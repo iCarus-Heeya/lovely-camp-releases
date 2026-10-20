@@ -145,6 +145,7 @@ fun BookshelfScreen(
     onOpenBook: (Book) -> Unit,
     onDeleteBook: (Book) -> Unit,
     onSettings: () -> Unit,
+    onPrototype: (() -> Unit)? = null,
     lastReaderBookId: String? = null,
     experienceSwitch: (@Composable () -> Unit)? = null,
     bottomBar: @Composable () -> Unit = {}
@@ -173,7 +174,12 @@ fun BookshelfScreen(
             ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    HighFidelityHeader(title = "书架", onNotes = onSettings, verticalPadding = 6.dp)
+                    HighFidelityHeader(
+                        title = "书架",
+                        onNotes = onSettings,
+                        onMore = onPrototype,
+                        verticalPadding = 6.dp
+                    )
                     Spacer(Modifier.height(16.dp))
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(

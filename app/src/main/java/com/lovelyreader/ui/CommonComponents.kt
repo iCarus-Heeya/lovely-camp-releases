@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
@@ -88,6 +89,7 @@ fun HighFidelityHeader(
     title: String,
     onBack: (() -> Unit)? = null,
     onNotes: (() -> Unit)? = null,
+    onMore: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
     verticalPadding: androidx.compose.ui.unit.Dp = 12.dp
@@ -149,19 +151,35 @@ fun HighFidelityHeader(
             ) {
                 trailing()
             }
-        } else if (onNotes != null) {
+        } else if (onNotes != null || onMore != null) {
             Row(
-                modifier = Modifier.clickable(onClick = onNotes),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.EditNote,
-                    contentDescription = "小纸条",
-                    tint = appColors().ink,
-                    modifier = Modifier.size(27.dp)
-                )
-                Text("小纸条", style = MaterialTheme.typography.titleMedium, color = appColors().ink)
+                onNotes?.let { onClick ->
+                    Row(
+                        modifier = Modifier.clickable(onClick = onClick),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.EditNote,
+                            contentDescription = "小纸条",
+                            tint = appColors().ink,
+                            modifier = Modifier.size(27.dp)
+                        )
+                        Text("小纸条", style = MaterialTheme.typography.titleMedium, color = appColors().ink)
+                    }
+                }
+                onMore?.let { onClick ->
+                    IconButton(onClick = onClick) {
+                        Icon(
+                            imageVector = Icons.Outlined.MoreHoriz,
+                            contentDescription = "更多",
+                            tint = appColors().ink
+                        )
+                    }
+                }
             }
         } else if (onBack != null) {
             Spacer(modifier = Modifier.width(24.dp))

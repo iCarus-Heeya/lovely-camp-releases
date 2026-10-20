@@ -207,6 +207,8 @@ fun LovelyReaderApp(
         audiobookViewModel.importTxt(uri)
     }
     var experience by rememberSaveable { mutableStateOf(AppExperience.Reader) }
+    val prototypeEnabled = highFidelityInteractivePrototypeEnabled(isDebugBuild)
+    var showPrototype by rememberSaveable { mutableStateOf(false) }
 
     val screen by viewModel.screen.collectAsState()
     val shelfBooks by viewModel.shelfBooks.collectAsState()
@@ -363,6 +365,9 @@ fun LovelyReaderApp(
         onSplashReady = onSplashReady
     ) {
         LovelyReaderTheme(theme = appTheme) {
+        if (showPrototype && prototypeEnabled) {
+            HighFidelityInteractivePrototypeScreen(onClose = { showPrototype = false })
+        } else {
         updateAvailable?.takeIf { showUpdatePrompt }?.let { manifest ->
             AlertDialog(
                 onDismissRequest = { showUpdatePrompt = false },
@@ -467,6 +472,9 @@ fun LovelyReaderApp(
             },
             onDeleteBook = { book -> viewModel.deleteBook(book.id) },
             onSettings = { viewModel.openNotes() },
+            onPrototype = if (prototypeEnabled) {
+                { showPrototype = true }
+            } else null,
             experienceSwitch = renderExperienceSwitch,
             bottomBar = { mainBottomBar(MainTab.Shelf) }
         )
@@ -572,6 +580,7 @@ fun LovelyReaderApp(
                 }
             },
         )
+        }
         }
         }
         }
