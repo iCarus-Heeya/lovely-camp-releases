@@ -8,6 +8,7 @@ import com.lovelyreader.ui.video.DramaViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -17,6 +18,176 @@ import org.junit.Test
 import java.io.IOException
 
 class DramaViewModelTest {
+    @Test
+    fun `player can select any source and switch back while keeping the matching episode`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val first = VideoSource("first", title.id, "线路一")
+        val second = VideoSource("second", title.id, "线路二")
+        val third = VideoSource("third", title.id, "线路三")
+        val firstEpisode = VideoEpisode("one", first.id, "第1集", "https://video.example/one", 0, title.id)
+        val thirdEpisode = VideoEpisode("three", third.id, "01", "https://video.example/three", 2, title.id)
+        val firstMedia = VideoMediaLink("https://media.example/one.m3u8")
+        val thirdMedia = VideoMediaLink("https://media.example/three.m3u8")
+        val viewModel = DramaViewModel(
+            rootResolver = FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok")),
+            siteAdapter = FakeAdapter(VideoTitleDetail(title, listOf(first, second, third)), mapOf(first.id to listOf(firstEpisode), third.id to listOf(thirdEpisode)), mapOf(firstEpisode.id to firstMedia, thirdEpisode.id to thirdMedia)),
+            library = FakeLibrary(), downloadEnqueuer = FakeDownloadEnqueuer(), coroutineScope = this
+        )
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(firstEpisode)
+        advanceUntilIdle()
+
+        assertTrue(viewModel.selectPlaybackSource(third))
+        advanceUntilIdle()
+        assertEquals(third, viewModel.selectedSource.value)
+        assertEquals(thirdEpisode, viewModel.playback.value.episode)
+        assertEquals(thirdMedia, viewModel.playback.value.media)
+        assertTrue(viewModel.selectPlaybackSource(first))
+        advanceUntilIdle()
+        assertEquals(firstEpisode, viewModel.playback.value.episode)
+        assertEquals(firstMedia, viewModel.playback.value.media)
+    }
+
+    @Test
+    fun `source without the same episode asks for manual selection instead of playing a different one`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val first = VideoSource("first", title.id, "线路一")
+        val second = VideoSource("second", title.id, "线路二")
+        val current = VideoEpisode("one", first.id, "第1集", "https://video.example/one", 0, title.id)
+        val other = VideoEpisode("four", second.id, "第4集", "https://video.example/four", 0, title.id)
+        val adapter = FakeAdapter(VideoTitleDetail(title, listOf(first, second)), mapOf(first.id to listOf(current), second.id to listOf(other)), mapOf(current.id to VideoMediaLink("https://media.example/one.m3u8"), other.id to VideoMediaLink("https://media.example/four.m3u8")))
+        val viewModel = DramaViewModel(FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1), VideoRootResolutionStatus.RESOLVED, "ok")), adapter, FakeLibrary(), FakeDownloadEnqueuer(), this)
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(current)
+        advanceUntilIdle()
+
+        assertTrue(viewModel.selectPlaybackSource(second))
+        advanceUntilIdle()
+        assertEquals(listOf(other), viewModel.sourceEpisodes.value)
+        assertEquals(null, viewModel.playback.value.media)
+        assertTrue(viewModel.playback.value.message.contains("手动选择"))
+        viewModel.openEpisode(other)
+        advanceUntilIdle()
+        assertEquals(other, viewModel.playback.value.episode)
+    }
+
+    @Test
+    fun `failed in-player source switch can retry without returning to detail`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val first = VideoSource("first", title.id, "线路一")
+        val second = VideoSource("second", title.id, "线路二")
+        val old = VideoEpisode("one", first.id, "第1集", "https://video.example/one", 0, title.id)
+        val next = VideoEpisode("two", second.id, "第1集", "https://video.example/two", 0, title.id)
+        val adapter = FakeAdapter(VideoTitleDetail(title, listOf(first, second)), mapOf(first.id to listOf(old), second.id to listOf(next)), mapOf(old.id to VideoMediaLink("https://media.example/one.m3u8"), next.id to VideoMediaLink("https://media.example/two.m3u8")))
+        val viewModel = DramaViewModel(FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1), VideoRootResolutionStatus.RESOLVED, "ok")), adapter, FakeLibrary(), FakeDownloadEnqueuer(), this)
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(old)
+        advanceUntilIdle()
+        adapter.remainingEpisodeFailures = 1
+
+        assertTrue(viewModel.selectPlaybackSource(second))
+        advanceUntilIdle()
+        assertFalse(viewModel.playback.value.isLoading)
+        assertTrue(viewModel.playback.value.message.contains("切换片源失败"))
+        viewModel.retryPlayback()
+        advanceUntilIdle()
+        assertEquals(next, viewModel.playback.value.episode)
+        assertNotNull(viewModel.playback.value.media)
+    }
+
+    @Test
+    fun `closing player during a source switch cannot restart playback in the background`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val first = VideoSource("first", title.id, "线路一")
+        val second = VideoSource("second", title.id, "线路二")
+        val old = VideoEpisode("one", first.id, "第1集", "https://video.example/one", 0, title.id)
+        val next = VideoEpisode("two", second.id, "第1集", "https://video.example/two", 0, title.id)
+        val base = FakeAdapter(VideoTitleDetail(title, listOf(first, second)), mapOf(first.id to listOf(old), second.id to listOf(next)), mapOf(old.id to VideoMediaLink("https://media.example/one.m3u8"), next.id to VideoMediaLink("https://media.example/two.m3u8")))
+        val pending = CompletableDeferred<Unit>()
+        val adapter = object : VideoSiteAdapter by base {
+            override suspend fun loadEpisodes(root: VideoSiteRoot, source: VideoSource): List<VideoEpisode> {
+                if (source.id == second.id) pending.await()
+                return base.loadEpisodes(root, source)
+            }
+        }
+        val viewModel = DramaViewModel(FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1), VideoRootResolutionStatus.RESOLVED, "ok")), adapter, FakeLibrary(), FakeDownloadEnqueuer(), this)
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(old)
+        advanceUntilIdle()
+        assertTrue(viewModel.selectPlaybackSource(second))
+        runCurrent()
+        viewModel.closePlayback()
+        pending.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(null, viewModel.playback.value.episode)
+        assertEquals(null, viewModel.playback.value.media)
+    }
+
+    @Test
+    fun `late source response cannot overwrite a newer in-player source selection`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val first = VideoSource("first", title.id, "线路一")
+        val slow = VideoSource("slow", title.id, "线路二")
+        val latest = VideoSource("latest", title.id, "线路三")
+        val old = VideoEpisode("one", first.id, "第1集", "https://video.example/one", 0, title.id)
+        val slowEpisode = VideoEpisode("two", slow.id, "第1集", "https://video.example/two", 0, title.id)
+        val latestEpisode = VideoEpisode("three", latest.id, "第1集", "https://video.example/three", 0, title.id)
+        val base = FakeAdapter(VideoTitleDetail(title, listOf(first, slow, latest)), mapOf(first.id to listOf(old), slow.id to listOf(slowEpisode), latest.id to listOf(latestEpisode)), mapOf(old.id to VideoMediaLink("https://media.example/one.m3u8"), slowEpisode.id to VideoMediaLink("https://media.example/two.m3u8"), latestEpisode.id to VideoMediaLink("https://media.example/three.m3u8")))
+        val pending = CompletableDeferred<Unit>()
+        val adapter = object : VideoSiteAdapter by base {
+            override suspend fun loadEpisodes(root: VideoSiteRoot, source: VideoSource): List<VideoEpisode> {
+                if (source.id == slow.id) pending.await()
+                return base.loadEpisodes(root, source)
+            }
+        }
+        val viewModel = DramaViewModel(FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1), VideoRootResolutionStatus.RESOLVED, "ok")), adapter, FakeLibrary(), FakeDownloadEnqueuer(), this)
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(old)
+        advanceUntilIdle()
+        assertTrue(viewModel.selectPlaybackSource(slow))
+        runCurrent()
+        assertTrue(viewModel.selectPlaybackSource(latest))
+        runCurrent()
+        pending.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(latest, viewModel.selectedSource.value)
+        assertEquals(latestEpisode, viewModel.playback.value.episode)
+    }
+
+    @Test
+    fun `unrecognised search pages show retryable unconfirmed result message`() = runTest {
+        val badPage = object : VideoPageFetcher {
+            override suspend fun get(url: String): String = "<html>unexpected</html>"
+        }
+        val router = object : VideoPageFetcher {
+            override suspend fun get(url: String): String = error("use search routes")
+            override fun searchRoutes() = VideoSearchRoutes(badPage, badPage)
+        }
+        val viewModel = DramaViewModel(
+            rootResolver = FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok")),
+            siteAdapter = DefaultVideoSiteAdapter(router),
+            library = FakeLibrary(),
+            downloadEnqueuer = FakeDownloadEnqueuer(),
+            coroutineScope = this
+        )
+        advanceUntilIdle()
+        viewModel.search("Drama")
+        advanceUntilIdle()
+        assertEquals("搜索结果暂时无法确认，请重试", viewModel.searchResults.value.message)
+        assertTrue(viewModel.searchResults.value.canRetry)
+        assertTrue(viewModel.searchResults.value.results.isEmpty())
+    }
+
     @Test
     fun `player failure can switch to the next source and reopen the same episode`() = runTest {
         val title = VideoTitle("drama", "Drama", "https://video.example/drama")
@@ -374,7 +545,7 @@ class DramaViewModelTest {
         advanceUntilIdle()
 
         assertEquals(null, viewModel.playback.value.media)
-        assertTrue(viewModel.playback.value.message.contains("公开播放"))
+        assertTrue(viewModel.playback.value.message.contains("没有可播放"))
     }
 
     @Test

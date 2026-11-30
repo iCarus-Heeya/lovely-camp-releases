@@ -37,6 +37,38 @@ class AndroidVideoPageFetcherNetworkTest {
     )
 
     @Test
+    fun `trusted search route bypasses a cached homepage`() = runTest {
+        val url = "https://www.88ystv.com/"
+        val cache = VideoSearchFormPageCache().apply {
+            store(url, "<form><input name=\"q\">old</form>")
+        }
+        val fallback = FakeTrustedVideoDnsFallback(
+            selection = allUsableAnswer,
+            trustedGetResult = { "<form><input name=\"q\">fresh</form>" }
+        )
+        val routes = AndroidVideoPageFetcher(
+            searchFormPageCache = cache,
+            trustedDnsFallback = fallback,
+            interactiveSearchClient = unusableDefaultClient()
+        ).searchRoutes()
+
+        assertTrue(routes.primary.get(url).contains("old"))
+        assertTrue(routes.trusted.get(url).contains("fresh"))
+        assertEquals(1, fallback.trustedGetCalls)
+    }
+
+    @Test
+    fun `search redirect guard rejects origin and credential changes`() {
+        requireSameOriginVideoSearchRedirect("https://video.example/a", "https://video.example:443/b")
+        listOf("https://other.example/b", "http://video.example/b", "https://user@video.example/b", "https://video.example:8443/b").forEach { url ->
+            try {
+                requireSameOriginVideoSearchRedirect("https://video.example/a", url)
+                org.junit.Assert.fail("should reject $url")
+            } catch (_: IllegalArgumentException) { }
+        }
+    }
+
+    @Test
     fun `GET uses filtered system addresses before trusted DNS`() = runTest {
         val fallback = FakeTrustedVideoDnsFallback(mixedSystemAnswer)
         val fetcher = AndroidVideoPageFetcher(

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -53,6 +54,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -61,13 +63,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Forward5
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Cast
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay5
@@ -87,7 +92,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -97,6 +105,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -112,8 +122,8 @@ import com.lovelyreader.video.VideoSource
 import com.lovelyreader.video.VideoTitle
 import com.lovelyreader.video.VideoPlaybackMode
 import com.lovelyreader.video.VideoRequestDiagnostic
-import com.lovelyreader.video.videoDebugVersionLabel
-import com.lovelyreader.video.videoDebugBuildIdLabel
+import com.lovelyreader.video.videoDiagnosticsVersionLabel
+import com.lovelyreader.video.videoDiagnosticsClipboardText
 import com.lovelyreader.video.castMediaTarget
 import com.lovelyreader.ui.SoftPanel
 import com.lovelyreader.ui.InkWashBackground
@@ -130,7 +140,7 @@ fun DramaScreen(
     viewModel: DramaViewModel,
     rankingViewModel: RankingViewModel? = null,
     onRankingSearch: (RankingSearchIntent) -> Unit = {},
-    debugDiagnostics: (() -> List<VideoRequestDiagnostic>)? = null,
+    diagnosticsProvider: () -> List<VideoRequestDiagnostic>,
     experienceSwitch: @Composable () -> Unit = {},
     detailExperienceSwitch: (@Composable () -> Unit)? = null,
     onHomeBack: () -> Unit = {},
@@ -217,7 +227,7 @@ fun DramaScreen(
                 viewModel.refreshDownloads()
                 page = DramaPage.Downloads
             },
-            onShowDiagnostics = debugDiagnostics?.let { { showDiagnostics = true } },
+            onShowDiagnostics = { showDiagnostics = true },
             experienceSwitch = currentExperienceSwitch,
             listState = homeListState,
             modifier = modifier
@@ -272,7 +282,11 @@ fun DramaScreen(
         DramaPage.Player -> DramaPlayerScreen(
             playback = playback,
             episodes = episodes,
+            sources = detail.detail?.sources.orEmpty(),
+            selectedSource = source,
             onPlayEpisode = viewModel::openEpisode,
+            onSelectSource = { viewModel.selectPlaybackSource(it) },
+            onRetryPlayback = viewModel::retryPlayback,
             hasAlternativeSource = viewModel.hasAlternativePlaybackSource(),
             onSwitchSource = viewModel::tryNextPlaybackSource,
             onBack = {
@@ -282,17 +296,18 @@ fun DramaScreen(
             modifier = modifier
         )
     }
-    if (showDiagnostics && debugDiagnostics != null) {
-        VideoDiagnosticsDialog(diagnostics = debugDiagnostics(), onDismiss = { showDiagnostics = false })
+    if (showDiagnostics) {
+        VideoDiagnosticsDialog(diagnostics = diagnosticsProvider(), onDismiss = { showDiagnostics = false })
     }
 }
 
 @Composable
 fun DramaExperience(
     viewModel: DramaViewModel,
+    diagnosticsProvider: () -> List<VideoRequestDiagnostic>,
     onHomeBack: () -> Unit = {},
     modifier: Modifier = Modifier
-) = DramaScreen(viewModel = viewModel, onHomeBack = onHomeBack, modifier = modifier)
+) = DramaScreen(viewModel = viewModel, diagnosticsProvider = diagnosticsProvider, onHomeBack = onHomeBack, modifier = modifier)
 
 internal enum class DramaPage { Home, Rankings, Detail, Downloads, Player }
 
@@ -370,7 +385,7 @@ internal fun DramaHomeStyledScreen(
     onOpenTitle: (VideoTitle) -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenRankings: () -> Unit = {},
-    onShowDiagnostics: (() -> Unit)?,
+    onShowDiagnostics: () -> Unit,
     experienceSwitch: @Composable () -> Unit,
     listState: LazyListState,
     modifier: Modifier = Modifier
@@ -390,17 +405,15 @@ internal fun DramaHomeStyledScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
             ) {
+                Spacer(Modifier.size(48.dp))
                 Box(modifier = Modifier.weight(1f), contentAlignment = androidx.compose.ui.Alignment.Center) {
                     experienceSwitch()
                 }
-                if (onShowDiagnostics != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .pointerInput(Unit) { detectTapGestures(onTap = { onShowDiagnostics() }) },
-                        contentAlignment = androidx.compose.ui.Alignment.Center
-                    ) { Text("⋯", color = colors.softGray, style = MaterialTheme.typography.titleLarge) }
-                }
+                TextButton(
+                    onClick = onShowDiagnostics,
+                    modifier = Modifier.size(48.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+                ) { Text("诊断", color = colors.softGray, style = MaterialTheme.typography.labelMedium) }
             }
         }
         item {
@@ -557,21 +570,21 @@ private fun VideoDiagnosticsDialog(
     val packageInfo = remember(context.packageName) {
         context.packageManager.getPackageInfo(context.packageName, 0)
     }
-    val versionLabel = videoDebugVersionLabel(packageInfo.versionName ?: "未知", PackageInfoCompat.getLongVersionCode(packageInfo))
-    val copiedText = diagnostics.joinToString("\n") { it.displayText }
-        .ifBlank { "尚未记录片源请求。请先搜索一次后再打开此处。" }
+    val versionName = packageInfo.versionName ?: "未知"
+    val versionCode = PackageInfoCompat.getLongVersionCode(packageInfo)
+    val versionLabel = videoDiagnosticsVersionLabel(versionName, versionCode)
+    val copiedText = videoDiagnosticsClipboardText(versionName, versionCode, diagnostics)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Column {
                 Text("片源调试")
                 Text(versionLabel, style = MaterialTheme.typography.bodySmall)
-                Text(videoDebugBuildIdLabel(), style = MaterialTheme.typography.bodySmall)
             }
         },
         text = {
             LazyColumn {
-                item { Text("仅调试版显示；地址已去除参数和令牌。") }
+                item { Text("复制内容包含网络与 DNS 信息；网址不含路径和参数。") }
                 item { Spacer(Modifier.height(8.dp)) }
                 items(diagnostics) { event ->
                     Text(event.displayText, style = MaterialTheme.typography.bodySmall)
@@ -1041,6 +1054,10 @@ fun DramaPlayerScreen(
     playback: DramaPlaybackUiState,
     episodes: List<VideoEpisode>,
     onPlayEpisode: (VideoEpisode) -> Unit,
+    sources: List<VideoSource> = emptyList(),
+    selectedSource: VideoSource? = null,
+    onSelectSource: (VideoSource) -> Unit = {},
+    onRetryPlayback: () -> Unit = {},
     hasAlternativeSource: Boolean = false,
     onSwitchSource: () -> Boolean = { false },
     onBack: () -> Unit,
@@ -1057,6 +1074,11 @@ fun DramaPlayerScreen(
     val castTarget = remember(castableMedia) { castMediaTarget(castableMedia) }
     val playerLayout = com.lovelyreader.ui.highFidelityPlayerLayout()
     val isPosterPreview = previewPosterUrl != null
+    val mediaHeight = if (isPosterPreview) {
+        playerLayout.previewMediaHeightDp.dp
+    } else {
+        (LocalConfiguration.current.screenWidthDp * 9 / 16).coerceIn(220, 380).dp
+    }
 
     // The concept player is a true dark surface, including the system status
     // bar. Restore the paper chrome when leaving the player so other pages do
@@ -1095,8 +1117,32 @@ fun DramaPlayerScreen(
         }
     }
 
+    var nativePlaybackError by remember(player) { mutableStateOf(player?.playerError != null) }
+    var nativeBuffering by remember(player) { mutableStateOf(player?.playbackState == Player.STATE_BUFFERING) }
+    var nativeBufferingTimedOut by remember(player) { mutableStateOf(false) }
+    var nativeRetryKey by remember(player) { mutableStateOf(0) }
     DisposableEffect(player) {
-        onDispose { player?.release() }
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) { nativePlaybackError = true }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                nativeBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) nativePlaybackError = false
+            }
+        }
+        player?.addListener(listener)
+        nativeBuffering = player?.playbackState == Player.STATE_BUFFERING
+        if (player?.playerError != null) nativePlaybackError = true
+        onDispose {
+            player?.removeListener(listener)
+            player?.release()
+        }
+    }
+    LaunchedEffect(player, nativeBuffering, nativeRetryKey) {
+        nativeBufferingTimedOut = false
+        if (player != null && nativeBuffering) {
+            delay(15_000)
+            if (player.playbackState == Player.STATE_BUFFERING) nativeBufferingTimedOut = true
+        }
     }
 
     DisposableEffect(castController) {
@@ -1138,16 +1184,16 @@ fun DramaPlayerScreen(
             .background(if (playerLayout.darkSurface) Color(0xFF111111) else Color.Black),
         verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
-        Box(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp)
                 .background(Color(0xFF050505))
-                .padding(horizontal = 18.dp)
+                .padding(horizontal = 18.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
         ) {
             Row(
                 modifier = Modifier
-                    .align(androidx.compose.ui.Alignment.CenterStart)
                     .clickable(onClick = onBack)
                     .padding(vertical = 8.dp),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
@@ -1158,17 +1204,18 @@ fun DramaPlayerScreen(
             }
             Text(
                 dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label),
-                modifier = Modifier.align(androidx.compose.ui.Alignment.Center),
+                modifier = Modifier.weight(1f).padding(start = 12.dp),
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(playerLayout.previewMediaHeightDp.dp)
+                .height(mediaHeight)
                 .background(Color.Black),
             contentAlignment = androidx.compose.ui.Alignment.Center
         ) {
@@ -1180,32 +1227,71 @@ fun DramaPlayerScreen(
                     modifier = Modifier.fillMaxSize()
                 )
             } else when {
-                playback.isLoading -> Text(playback.message, color = Color.White, style = MaterialTheme.typography.bodyLarge)
+                playback.isLoading -> PlayerLoadingIndicator(playback.message)
                 usesSitePlayer && playbackUrl != null -> SitePlayerWebView(
                     episodeUrl = playbackUrl,
                     onMediaDiscovered = { candidate -> discoveredMedia = candidate },
-                    onBack = onBack,
                     hasAlternativeSource = hasAlternativeSource,
                     onSwitchSource = onSwitchSource,
                     modifier = Modifier.fillMaxSize()
                 )
-                player != null -> NativePlayerSurface(
-                    player = player,
-                    onFullscreen = { showNativeFullscreen = true },
-                    modifier = Modifier.fillMaxSize()
-                )
-                else -> Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("本集暂时无法在应用内播放", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                    Text(playback.message.ifBlank { "该播放源没有提供公开可播放的媒体地址。请返回选集后尝试其他播放源。" }, style = MaterialTheme.typography.bodyMedium, color = Color.LightGray)
-                    if (hasAlternativeSource) {
-                        Button(onClick = { onSwitchSource() }) { Text("切换片源") }
+                player != null -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                    NativePlayerSurface(
+                        player = player,
+                        onFullscreen = { showNativeFullscreen = true },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (nativePlaybackError || nativeBufferingTimedOut) {
+                        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .82f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                        PlayerProblemPanel(
+                            title = if (nativePlaybackError) "播放遇到问题" else "播放器加载较慢",
+                            message = if (nativePlaybackError) "当前片源暂时无法播放，请重试或选择其他片源。" else "等待超过 15 秒，可以重试或选择其他片源。",
+                            onRetry = { nativePlaybackError = false; nativeRetryKey++; player.prepare(); player.playWhenReady = true },
+                            onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
+                        )
+                        }
+                    } else if (nativeBuffering) {
+                        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                        PlayerLoadingIndicator("正在加载视频…")
+                        }
                     }
                 }
+                else -> PlayerProblemPanel(
+                    title = "本集暂时无法播放",
+                    message = playback.message.ifBlank { "当前片源暂时不可用，请选择其他片源。" },
+                    onRetry = if (playback.episode != null &&
+                        (playback.episode.sourceId == selectedSource?.id || episodes.isEmpty())) onRetryPlayback else null,
+                    onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
+                )
             }
         }
         Column(modifier = Modifier.fillMaxWidth().background(Color(0xFF171717)).padding(horizontal = 16.dp, vertical = 0.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("播放源", style = MaterialTheme.typography.titleMedium, color = Color.White, modifier = Modifier.padding(top = 12.dp))
+            if (sources.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(sources, key = { it.id }) { item ->
+                        val selected = item.id == selectedSource?.id
+                        FilterChip(
+                            selected = selected,
+                            onClick = { if (!selected) onSelectSource(item) },
+                            enabled = playback.episode != null,
+                            modifier = Modifier.widthIn(max = 180.dp),
+                            leadingIcon = if (selected) ({ Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }) else null,
+                            label = { Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = Color(0xFF292929),
+                                labelColor = Color(0xFFEDEDED),
+                                selectedContainerColor = Color(0xFFA44A36),
+                                selectedLabelColor = Color.White,
+                                selectedLeadingIconColor = Color.White
+                            )
+                        )
+                    }
+                }
+            } else {
+                Text("暂无可选播放源", style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Text("片源", style = MaterialTheme.typography.titleLarge, color = Color.White)
                 if (castTarget != null) {
                     Button(onClick = {
                         showDlnaPicker = true
@@ -1266,12 +1352,6 @@ fun DramaPlayerScreen(
                 }
             }
             if (castMessage.isNotBlank()) Text(castMessage, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
-            if (usesSitePlayer) {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Icon(Icons.Outlined.Info, contentDescription = "片源说明", tint = Color.Gray, modifier = Modifier.size(17.dp))
-                    Text("当前片源使用站内播放器，应用不会伪造公开投屏或下载地址。", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
-                }
-            }
             if (episodes.isNotEmpty()) {
                 Text("快速换集", style = MaterialTheme.typography.titleMedium, color = Color.White)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1325,6 +1405,7 @@ fun DramaPlayerScreen(
             },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
             AndroidView(
                 factory = { viewContext ->
                     PlayerView(viewContext).apply {
@@ -1343,6 +1424,77 @@ fun DramaPlayerScreen(
                 update = { it.player = player },
                 modifier = Modifier.fillMaxSize().background(Color.Black)
             )
+            if (nativePlaybackError || nativeBufferingTimedOut) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .82f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                PlayerProblemPanel(
+                    title = if (nativePlaybackError) "播放遇到问题" else "播放器加载较慢",
+                    message = if (nativePlaybackError) "当前片源暂时无法播放，请重试或选择其他片源。" else "等待超过 15 秒，可以重试或选择其他片源。",
+                    onRetry = { nativePlaybackError = false; nativeRetryKey++; player.prepare(); player.playWhenReady = true },
+                    onSwitchSource = if (hasAlternativeSource) ({
+                        showNativeFullscreen = false
+                        activity?.exitVideoImmersive()
+                        onSwitchSource()
+                        Unit
+                    }) else null
+                )
+                }
+            } else if (nativeBuffering) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                PlayerLoadingIndicator("正在加载视频…")
+                }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerLoadingIndicator(message: String) {
+    Column(
+        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.padding(20.dp)
+    ) {
+        CircularProgressIndicator(color = Color(0xFFEAA18F), modifier = Modifier.size(30.dp), strokeWidth = 3.dp)
+        Text(message.ifBlank { "正在加载播放器…" }, color = Color.White, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun PlayerProblemPanel(
+    title: String,
+    message: String,
+    onRetry: (() -> Unit)?,
+    onSwitchSource: (() -> Unit)?
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF30221F)),
+        border = BorderStroke(1.dp, Color(0xFFA85C4A))
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Color(0xFFFFB5A4), modifier = Modifier.size(23.dp))
+                Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+            Text(message, color = Color(0xFFFFE7DF), style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (onRetry != null || onSwitchSource != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (onRetry != null) {
+                        Button(
+                            onClick = onRetry,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB34F3A), contentColor = Color.White)
+                        ) { Text("重新播放", maxLines = 1) }
+                    }
+                    if (onSwitchSource != null) {
+                        OutlinedButton(onClick = onSwitchSource, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, Color(0xFFFFB5A4))) {
+                            Text("换个片源", color = Color.White, maxLines = 1)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1525,7 +1677,6 @@ private fun formatVideoTime(milliseconds: Long): String {
 private fun SitePlayerWebView(
     episodeUrl: String,
     onMediaDiscovered: (com.lovelyreader.video.VideoMediaLink) -> Unit,
-    onBack: () -> Unit,
     hasAlternativeSource: Boolean = false,
     onSwitchSource: () -> Boolean = { false },
     modifier: Modifier = Modifier
@@ -1605,29 +1756,37 @@ private fun SitePlayerWebView(
                 webView.loadUrl(episodeUrl)
             }
         },
+        onRelease = { webView ->
+            // A switched-away provider must not keep playing in a detached WebView.
+            // Pending site probes may still run briefly, so do not destroy the view here.
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.onPause()
+        },
         modifier = Modifier.fillMaxSize()
     )
-    if (sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed) == SitePlayerContentVisibility.Failed) {
-        SoftPanel(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            Text("播放器连接失败", style = MaterialTheme.typography.titleMedium, color = appColors().cocoa)
-            Text("当前片源的播放器资源没有完成连接。请重试当前片源，或返回选集切换播放源。", style = MaterialTheme.typography.bodyMedium, color = appColors().softGray)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { retryKey++ }) { Text("重新连接") }
-                if (hasAlternativeSource) Button(onClick = { onSwitchSource() }) { Text("切换片源") }
-                OutlinedButton(onClick = onBack) { Text("返回选集") }
-            }
+    val visibility = sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed)
+    when (sitePlayerFeedback(playerReady, visibility == SitePlayerContentVisibility.Failed, loadTimedOut)) {
+        SitePlayerFeedback.Failed -> Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            PlayerProblemPanel(
+                title = "播放器连接失败",
+                message = "当前片源暂时无法连接，请重试或选择其他片源。",
+                onRetry = { retryKey++ },
+                onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
+            )
         }
-    }
-    if (loadTimedOut && !playerReady && !providerFailed && !mainFrameFailed) {
-        SoftPanel(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            Text("播放器加载较慢", style = MaterialTheme.typography.titleMedium, color = appColors().cocoa)
-            Text("片源页面超过 15 秒仍未响应。可以重新连接，或返回选集切换播放源。", style = MaterialTheme.typography.bodyMedium, color = appColors().softGray)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { retryKey++ }) { Text("重新连接") }
-                if (hasAlternativeSource) Button(onClick = { onSwitchSource() }) { Text("切换片源") }
-                OutlinedButton(onClick = onBack) { Text("返回选集") }
-            }
+        SitePlayerFeedback.Slow -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .90f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            PlayerProblemPanel(
+                title = "播放器加载较慢",
+                message = "等待超过 15 秒，可以重试或选择其他片源。",
+                onRetry = { retryKey++ },
+                onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
+            )
         }
+        SitePlayerFeedback.Loading -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            PlayerLoadingIndicator("正在加载播放器…")
+        }
+        SitePlayerFeedback.None -> Unit
     }
     }
     }

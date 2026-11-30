@@ -1,5 +1,28 @@
 # Project Memory
 
+## 2026-12-01 — v0.9.43+130 播放页切源与状态提示（正式发布进行中）
+
+- 用户表示上一版家庭 Wi-Fi 搜索“好像解决了”，属初步反馈；未把该反馈扩展为所有片源和播放器链路均通过。
+- 播放页常驻来源选择，切源时按名称或集数匹配原集，无匹配提示手动选集；来源加载失败可原地重试，旧响应和退出播放后的迟到结果不应启动旧播放。站内和 Media3 播放增加加载/超时/错误提示，站内切走时暂停旧 WebView。
+- 本地 Android JVM 636 tests、0 failures、0 errors、8 skipped；Debug/Release assemble 和 Release lintVital 通过；两包 `com.lovelyreader`、0.9.43/130、v2 单签名和 zipalign 通过。
+- 根目录 Debug SHA-256 `B74B744E59C4C6959CFA390BEF080CF0DAC93ACF386D89492C678989D4101055`，Release SHA-256 `2A4E7AF0AFB95DD4C6C154ED74D4C6DE8DE0B07BE810DAE4EF8609AC01CB46D1`；候选和 MuMu 隔离视觉证据见 `../artifacts/candidates/20261201-player-v0.9.43/`。
+- 当前仍在最终视觉核验和正式发布流程；在 GitHub Latest、下载资产及摘要完成核验前不得写成已公开发布。第三方 iframe 里的不可观测播放失败和用户鸿蒙真机仍为限制。
+
+## 2026-11-30 — v0.9.42+129 家庭 Wi-Fi 搜索恢复（本地候选）
+
+- 搜索异常或零卡片时自动重新请求可信 DNS 路径并绕过首页缓存；未确认结果显示可重试提示，正式版和调试版继续提供诊断。此改动不覆盖 WebView 播放器子资源。
+- Android JVM 630 tests、0 failures、0 errors、8 skipped；Debug/Release assemble 和 Release lintVital、aapt、v2 单签名和 zipalign 通过。测试构建副本的所有已修改及新增源码和测试文件已与项目内容逐一核对。
+- MuMu 的独立 Release 测试包触发可信 DNS 搜索，模拟器目标 TLS 失败后显示可重试提示；原有包未覆盖，测试包已卸载，模拟器已关闭。这不是用户家庭网络通过的证据。
+- 根目录当前 Debug SHA-256 `97BDB48B7A9C9B1131EB2100237BC607E1593712A50FA749DB5D8C4B433D5C13`，Release SHA-256 `B488B21514AB8CEA88BD44941D2F1CCA24F4303672940FDE5CE5A0839ACB3679`；候选在 `../artifacts/candidates/20261130-home-wifi-search-v0.9.42/`；未提交、未 push/tag/公开发布。
+- 当前手机、家庭 Wi-Fi 和播放链路仍未实测；不可把受控测试结果当作用户设备已修复。播放器评估及范围见 `../docs/video/task-52-home-wifi-search-recovery-20261130.md`。
+
+## 2026-11-30 — v0.9.41+128 片源诊断常驻（本地候选）
+
+- 应用户要求，追剧首页的“诊断”在正式版和调试版均显示；复制内容包括版本、脱敏网络事件和搜索入口/结果数量，不含剧名或 URL 路径和参数。
+- JVM 613 tests、0 failures、0 errors、8 skipped；正式版 lintVital/assemble 和调试版 assemble 成功，两个 APK v2 单签名、zipalign 通过。MuMu 用独立测试包名分别验证 release/debug 入口、弹窗、复制与粘贴，未覆盖模拟器中的原应用；证据位于 `../artifacts/candidates/20261130-video-diagnostics-v0.9.41/`。
+- 根目录候选 Debug SHA-256 `01F85FE32B8AB2107F21B0C9C3454079AF9126E92098D72AE06B02568E234EB8`，Release SHA-256 `C60B738A6CB345545DA35A5D83D44E5DC5F3ED9F1DC52462300D53CA03AC1662`。旧 0.9.40 pair 已归档；未 push/tag/公开发布。
+- 家庭 Wi-Fi 搜索显示空结果的当前根因尚未确认；鸿蒙手机安装兼容性、诊断与真实播放均待现场验证。不得把模拟器测试写成家庭网络已修复。
+
 ## 2026-10-18 — v0.9.40+127 公开发布完成
 
 - 已完成公开发布：发布代码提交 `ad640f67b3d7ec334adebd3f2762e70a2035048d` 已推送到 `main`，随后追加发布记录提交 `91bf858a38629d6e80922d2b642b312dbf7c3f55`；精确注释标签 `v0.9.40+127` 指向同一发布树的标签提交 `1b8d0734aa70e491be54f0d911206e0d3d579704`。排行榜大文件已改为 Git LFS，发布工作流使用 `actions/checkout` 的 `lfs: true`。

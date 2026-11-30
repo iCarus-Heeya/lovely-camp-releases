@@ -5,6 +5,9 @@ import java.net.URI
 interface VideoPageFetcher {
     suspend fun get(url: String): String
 
+    /** Optional independent routes for an interactive search; other fetchers retain their old behavior. */
+    fun searchRoutes(): VideoSearchRoutes? = null
+
     /**
      * Submits an ordinary HTML form. Existing fetchers which only support GET
      * deliberately fail rather than silently changing a POST search into a GET.
@@ -13,6 +16,8 @@ interface VideoPageFetcher {
         throw UnsupportedOperationException("POST form fetching is not available")
     }
 }
+
+data class VideoSearchRoutes(val primary: VideoPageFetcher, val trusted: VideoPageFetcher)
 
 interface VideoRootStore {
     fun load(): VideoSiteRoot?

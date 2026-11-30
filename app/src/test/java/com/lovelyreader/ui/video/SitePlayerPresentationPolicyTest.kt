@@ -5,6 +5,14 @@ import org.junit.Test
 
 class SitePlayerPresentationPolicyTest {
     @Test
+    fun `entry page can finish while loading feedback remains until the player is ready`() {
+        assertEquals(SitePlayerContentVisibility.Visible, sitePlayerContentVisibility(true, false, false))
+        assertEquals(SitePlayerFeedback.Loading, sitePlayerFeedback(playerReady = false, failed = false, timedOut = false))
+        assertEquals(SitePlayerFeedback.Slow, sitePlayerFeedback(playerReady = false, failed = false, timedOut = true))
+        assertEquals(SitePlayerFeedback.None, sitePlayerFeedback(playerReady = true, failed = false, timedOut = true))
+        assertEquals(SitePlayerFeedback.Failed, sitePlayerFeedback(playerReady = false, failed = true, timedOut = true))
+    }
+    @Test
     fun `finished episode page is visible even before provider callback arrives`() {
         assertEquals(
             SitePlayerContentVisibility.Visible,

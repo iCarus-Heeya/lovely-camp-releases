@@ -78,7 +78,13 @@ jobs:
           VERSION_CODE=$(grep -m1 'versionCode = ' app/build.gradle.kts | sed -E 's/.*= *([0-9]+).*/\1/')
           cp app/build/outputs/apk/release/app-release.apk "lovely-camp-v${VERSION_NAME}.apk"
           SHA256=$(sha256sum "lovely-camp-v${VERSION_NAME}.apk" | awk '{print $1}')
-          printf '老婆的小营地 v%s\n\n自动构建并签名。\n\nSHA-256: `%s`\n' "$VERSION_NAME" "$SHA256" > release-notes.md
+          NOTES="docs/releases/v${VERSION_NAME}.md"
+          if [ -f "$NOTES" ]; then
+            cp "$NOTES" release-notes.md
+          else
+            printf '老婆的小营地 v%s\n' "$VERSION_NAME" > release-notes.md
+          fi
+          printf '\nSHA-256: `%s`\n' "$SHA256" >> release-notes.md
           python3 - "$VERSION_NAME" "$VERSION_CODE" "$SHA256" <<'PY'
           import json
           import sys

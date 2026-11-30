@@ -3,6 +3,10 @@ package com.lovelyreader.source
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
@@ -12,6 +16,17 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.Charset
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+
+/** Request cancellation tries to close a blocking connection without blocking the caller thread. */
+@OptIn(InternalCoroutinesApi::class)
+internal fun closeHttpConnectionOnCancellation(connection: HttpURLConnection, context: CoroutineContext): DisposableHandle? =
+    context[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+        if (cause != null) {
+            Dispatchers.IO.dispatch(EmptyCoroutineContext, Runnable { runCatching { connection.disconnect() } })
+        }
+    }
 
 data class HttpTimeoutConfiguration(val connectMillis: Int, val readMillis: Int)
 
@@ -21,7 +36,9 @@ class HttpTextClient(
     private val connectTimeoutMillis: Int = 12_000,
     private val readTimeoutMillis: Int = 60_000,
     private val connectionFactory: ((URL) -> HttpURLConnection)? = null,
-    private val responseInspector: ((responseCode: Int, body: String) -> Unit)? = null
+    private val responseInspector: ((responseCode: Int, body: String) -> Unit)? = null,
+    private val redirectInspector: ((currentUrl: String, nextUrl: String) -> Unit)? = null,
+    private val closeConnectionOnCancellation: Boolean = false
 ) {
     private var lastRequestAtMillis: Long = 0
     private val requestGate = Mutex()
@@ -72,8 +89,12 @@ class HttpTextClient(
     ): String = withContext(Dispatchers.IO) {
         waitForPoliteInterval()
         val connection = openConnection(url, method, body, contentType, referer)
+        val cancellationHandle = if (closeConnectionOnCancellation) {
+            closeHttpConnectionOnCancellation(connection, kotlinx.coroutines.currentCoroutineContext())
+        } else null
 
         try {
+            if (closeConnectionOnCancellation) kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (body != null) {
                 connection.outputStream.use { it.write(body) }
             }
@@ -84,6 +105,7 @@ class HttpTextClient(
                     location = connection.getHeaderField("Location"),
                     safety = safety ?: SourceSafety(url)
                 ).getOrThrow()
+                redirectInspector?.invoke(url, nextUrl)
                 connection.disconnect()
                 return@withContext request(
                     nextUrl,
@@ -123,7 +145,11 @@ class HttpTextClient(
             } else {
                 text
             }
+        } catch (error: Throwable) {
+            if (closeConnectionOnCancellation) kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            throw error
         } finally {
+            cancellationHandle?.dispose()
             connection.disconnect()
         }
     }

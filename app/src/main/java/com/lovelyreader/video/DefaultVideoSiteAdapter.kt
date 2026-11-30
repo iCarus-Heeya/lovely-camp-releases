@@ -1,8 +1,12 @@
 package com.lovelyreader.video
 
+import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import kotlinx.coroutines.CancellationException
+
+internal class VideoSearchPageException : IOException("片源搜索页面异常，请重试")
 
 /**
  * A conservative adapter for site pages exposed by the currently validated root.
@@ -12,30 +16,84 @@ import java.nio.charset.StandardCharsets
  * an unavailable source from a successful empty result and offer a retry.
  */
 class DefaultVideoSiteAdapter(
-    private val pageFetcher: VideoPageFetcher
+    private val pageFetcher: VideoPageFetcher,
+    private val recordSearchDiagnostic: (String, String) -> Unit = { _, _ -> }
 ) : VideoSiteAdapter {
+    private val searchAttempts = VideoSearchAttemptRunner()
+
     override suspend fun search(root: VideoSiteRoot, query: String): List<VideoTitle> {
         val rootUrl = validRoot(root) ?: return emptyList()
         val trimmedQuery = query.trim()
         if (trimmedQuery.isEmpty()) return emptyList()
 
-        val rootPage = fetch(rootUrl)
-        val search = searchRequest(rootUrl, parse(rootPage)) ?: return emptyList()
+        val routes = pageFetcher.searchRoutes()
+            ?: return searchOnRoute(pageFetcher, rootUrl, trimmedQuery).titles
+
+        val primary = try {
+            searchAttempts.run(PRIMARY_SEARCH_BUDGET_MILLIS) {
+                searchOnRoute(routes.primary, rootUrl, trimmedQuery)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: IOException) {
+            if (error is VideoHttpResponseException && error.accessRestricted) throw error
+            recordSearchDiagnostic(rootUrl.toString(), "普通搜索请求失败，准备备用路径")
+            null
+        }
+        if (primary != null && primary.titles.isNotEmpty()) return primary.titles
+
+        recordSearchDiagnostic(rootUrl.toString(), "普通搜索未找到可确认结果，正在重新获取首页并使用可信 DNS")
+        val trusted = try {
+            searchAttempts.run(TRUSTED_SEARCH_BUDGET_MILLIS) {
+                searchOnRoute(routes.trusted, rootUrl, trimmedQuery)
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: IOException) {
+            recordSearchDiagnostic(rootUrl.toString(), "可信 DNS 搜索失败：${error.javaClass.simpleName}")
+            throw error
+        } ?: throw IOException("备用搜索超时，请重试")
+
+        if (trusted.titles.isNotEmpty()) {
+            recordSearchDiagnostic(rootUrl.toString(), "可信 DNS 搜索找到剧集")
+            return trusted.titles
+        }
+        if (trusted.confirmedEmpty) {
+            recordSearchDiagnostic(rootUrl.toString(), "可信 DNS 搜索确认没有匹配结果")
+            return emptyList()
+        }
+        recordSearchDiagnostic(rootUrl.toString(), "备用搜索页面无法确认结果")
+        throw VideoSearchPageException()
+    }
+
+    private suspend fun searchOnRoute(
+        fetcher: VideoPageFetcher,
+        rootUrl: URI,
+        trimmedQuery: String
+    ): SearchRouteResult {
+        val rootPage = fetcher.get(rootUrl.toString())
+        val search = searchRequest(rootUrl, parse(rootPage))
+        if (search == null) {
+            recordSearchDiagnostic(rootUrl.toString(), "首页没有可识别的搜索入口")
+            return SearchRouteResult(emptyList(), confirmedEmpty = false)
+        }
+        recordSearchDiagnostic(rootUrl.toString(), "已识别搜索入口")
+        var allCandidatesConfirmedEmpty = true
         for (candidateQuery in searchQueryCandidates(trimmedQuery)) {
             val resultPage = when (search.method) {
-                SearchMethod.POST -> pageFetcher.postForm(
+                SearchMethod.POST -> fetcher.postForm(
                     search.action.toString(),
                     mapOf(search.parameter to candidateQuery)
                 )
                 SearchMethod.GET -> {
                     val searchUrl = appendQuery(search.action, search.parameter, candidateQuery)
                         ?.takeIf { isSameOrigin(rootUrl, it) }
-                        ?: return emptyList()
-                    fetch(searchUrl)
+                        ?: return SearchRouteResult(emptyList(), confirmedEmpty = false)
+                    fetcher.get(searchUrl.toString())
                 }
             }
 
-            val resultDocument = parse(resultPage)
+            val resultDocument = parse(resultPage, captureVisibleText = true)
             val titles = resultDocument.anchors.mapNotNull { anchor ->
                 if (!isTitleMarker(anchor.attributes) && !is88ysTitleCard(anchor)) return@mapNotNull null
                 val detailUrl = rootBoundUrl(rootUrl, anchor.href) ?: return@mapNotNull null
@@ -61,9 +119,20 @@ class DefaultVideoSiteAdapter(
                     updateInfo = card.updateInfo
                 )
             }.distinctBy(VideoTitle::detailUrl)
-            if (titles.isNotEmpty()) return titles
+            recordSearchDiagnostic(rootUrl.toString(), "搜索结果页识别到 ${titles.size} 条剧集")
+            if (titles.isNotEmpty()) return SearchRouteResult(titles, confirmedEmpty = false)
+            if (!hasExplicitEmptySearchResult(resultDocument)) allCandidatesConfirmedEmpty = false
         }
-        return emptyList()
+        return SearchRouteResult(emptyList(), allCandidatesConfirmedEmpty)
+    }
+
+    private data class SearchRouteResult(val titles: List<VideoTitle>, val confirmedEmpty: Boolean)
+
+    private fun hasExplicitEmptySearchResult(document: ParsedDocument): Boolean {
+        val visible = document.visibleText.replace(Regex("\\s+"), "")
+        return Regex("(?:相关共|共|找到|搜索到)0(?:条|部|个|项)").containsMatchIn(visible) ||
+            Regex("(?:没有|未找到|暂无)(?:找到)?(?:相关|匹配)?(?:结果|影片|剧集)").containsMatchIn(visible) ||
+            Regex("(?i)(?:0results?|noresults?found)").containsMatchIn(visible)
     }
 
     override suspend fun loadDetail(root: VideoSiteRoot, titleUrl: String): VideoTitleDetail? {
@@ -444,10 +513,11 @@ class DefaultVideoSiteAdapter(
 
     private fun withoutFragment(uri: URI): URI = URI(uri.scheme, uri.authority, uri.path, uri.query, null)
 
-    private fun parse(html: String): ParsedDocument {
+    private fun parse(html: String, captureVisibleText: Boolean = false): ParsedDocument {
         val tags = mutableListOf<HtmlTag>()
         val anchors = mutableListOf<HtmlAnchor>()
         val elements = mutableListOf<Element>()
+        val visibleText = StringBuilder()
         var index = 0
 
         while (index < html.length) {
@@ -459,7 +529,9 @@ class DefaultVideoSiteAdapter(
             if (html[index] != '<') {
                 val textEnd = html.indexOf('<', index).let { if (it == -1) html.length else it }
                 if (elements.lastOrNull()?.visible != false) {
-                    elements.asReversed().firstNotNullOfOrNull(Element::anchor)?.text?.append(decodeEntities(html.substring(index, textEnd)))
+                    val text = decodeEntities(html.substring(index, textEnd))
+                    if (captureVisibleText) visibleText.append(text).append(' ')
+                    elements.asReversed().firstNotNullOfOrNull(Element::anchor)?.text?.append(text)
                 }
                 index = textEnd
                 continue
@@ -469,7 +541,7 @@ class DefaultVideoSiteAdapter(
             consumeTag(html.substring(index + 1, tagEnd).trim(), elements, tags, anchors)
             index = tagEnd + 1
         }
-        return ParsedDocument(tags, anchors)
+        return ParsedDocument(tags, anchors, visibleText.toString())
     }
 
     private fun consumeTag(
@@ -548,13 +620,15 @@ class DefaultVideoSiteAdapter(
         val categoryInfo: String? = null,
         val updateInfo: String? = null
     )
-    private data class ParsedDocument(val tags: List<HtmlTag>, val anchors: List<HtmlAnchor>)
+    private data class ParsedDocument(val tags: List<HtmlTag>, val anchors: List<HtmlAnchor>, val visibleText: String)
     private data class HtmlTag(val name: String, val attributes: Map<String, String>, val visible: Boolean, val text: String = "")
     private data class HtmlAnchor(val href: String, val attributes: Map<String, String>, val text: String)
     private data class HtmlAnchorBuilder(val href: String, val attributes: Map<String, String>, val text: StringBuilder = StringBuilder())
     private data class Element(val name: String, val visible: Boolean, val anchor: HtmlAnchorBuilder?)
 
     private companion object {
+        const val PRIMARY_SEARCH_BUDGET_MILLIS = 10_000L
+        const val TRUSTED_SEARCH_BUDGET_MILLIS = 17_000L
         val tagNamePattern = Regex("""[A-Za-z][A-Za-z0-9:-]*""")
         val attributePattern = Regex("""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
         val titleClassTokens = setOf("title", "video-title", "movie-title", "drama-title")

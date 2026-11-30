@@ -4,8 +4,10 @@ import android.content.Context
 import android.net.ConnectivityManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import com.lovelyreader.network.isUnsafeNetworkAddress
+import com.lovelyreader.source.closeHttpConnectionOnCancellation
 import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet4Address
@@ -31,10 +33,11 @@ private const val TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS = 8_000
 
 /** The fixed AliDNS bootstrap must stay HTTPS-only, bounded, and redirect-free. */
 internal fun configureVideoTrustedDnsBootstrapConnection(
-    connection: java.net.HttpURLConnection
+    connection: java.net.HttpURLConnection,
+    timeoutMillis: Int = TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS
 ): java.net.HttpURLConnection = connection.apply {
-    connectTimeout = TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS
-    readTimeout = TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS
+    connectTimeout = timeoutMillis
+    readTimeout = timeoutMillis
     instanceFollowRedirects = false
     setRequestProperty("Accept", "application/json")
     setRequestProperty("User-Agent", "LovelyCamp/1.0 trusted-dns")
@@ -184,8 +187,14 @@ interface TrustedVideoDnsFallback {
     suspend fun get(url: String): String
     suspend fun postForm(url: String, fields: Map<String, String>): String
 
+    suspend fun getForSearch(url: String): String = get(url)
+    suspend fun postFormForSearch(url: String, fields: Map<String, String>): String = postForm(url, fields)
+
     /** Uses already-resolved system addresses while preserving the original host for TLS. */
     suspend fun getUsingAddresses(url: String, addresses: List<InetAddress>): String = get(url)
+
+    suspend fun getUsingAddressesForSearch(url: String, addresses: List<InetAddress>): String =
+        getUsingAddresses(url, addresses)
 
     /** Uses already-resolved system addresses while preserving the original host for TLS. */
     suspend fun postFormUsingAddresses(
@@ -193,6 +202,12 @@ interface TrustedVideoDnsFallback {
         fields: Map<String, String>,
         addresses: List<InetAddress>
     ): String = postForm(url, fields)
+
+    suspend fun postFormUsingAddressesForSearch(
+        url: String,
+        fields: Map<String, String>,
+        addresses: List<InetAddress>
+    ): String = postFormUsingAddresses(url, fields, addresses)
 }
 
 internal object NoopTrustedVideoDnsFallback : TrustedVideoDnsFallback {
@@ -209,7 +224,9 @@ internal object NoopTrustedVideoDnsFallback : TrustedVideoDnsFallback {
 internal class TrustedVideoDnsResolver(
     private val openBootstrapConnection: (URL, InetAddress) -> java.net.HttpURLConnection,
     private val openHostnameConnection: (URL) -> java.net.HttpURLConnection,
-    private val bootstrapAddresses: List<String> = trustedDnsBootstrapAddresses()
+    private val bootstrapAddresses: List<String> = trustedDnsBootstrapAddresses(),
+    private val timeoutMillis: Int = TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS,
+    private val closeOnCancellation: Boolean = false
 ) {
     suspend fun resolve(host: String): List<InetAddress> = withContext(Dispatchers.IO) {
         require(host.isNotBlank()) { "可信 DNS 主机为空" }
@@ -219,12 +236,16 @@ internal class TrustedVideoDnsResolver(
         var lastError: IOException? = null
 
         for (rawBootstrapAddress in bootstrapAddresses) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val bootstrapAddress = parseTrustedIpv4Address(rawBootstrapAddress) ?: continue
             var connection: java.net.HttpURLConnection? = null
+            var cancellationHandle: kotlinx.coroutines.DisposableHandle? = null
             try {
                 connection = openBootstrapConnection(resolverUrl, bootstrapAddress).apply {
-                    configureVideoTrustedDnsBootstrapConnection(this)
+                    configureVideoTrustedDnsBootstrapConnection(this, timeoutMillis)
                 }
+                if (closeOnCancellation) cancellationHandle = closeHttpConnectionOnCancellation(connection, kotlinx.coroutines.currentCoroutineContext())
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val responseCode = connection.responseCode
                 responseReceived = true
                 if (responseCode !in 200..299) {
@@ -234,12 +255,14 @@ internal class TrustedVideoDnsResolver(
                 if (resolved.isNotEmpty()) return@withContext resolved
                 throw IOException("可信 DNS 引导未返回可用 A 记录")
             } catch (error: Throwable) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (error is CancellationException) throw error
                 lastError = IOException(
                     "可信 DNS 引导地址 ${bootstrapAddress.hostAddress} 查询失败",
                     error
                 )
             } finally {
+                cancellationHandle?.dispose()
                 connection?.disconnect()
             }
         }
@@ -248,10 +271,14 @@ internal class TrustedVideoDnsResolver(
         // allowing the resolver's normal hostname route. Keep this as a final, bounded fallback;
         // the URL remains a fixed HTTPS endpoint with platform certificate verification.
         var hostnameConnection: java.net.HttpURLConnection? = null
+        var hostnameCancellationHandle: kotlinx.coroutines.DisposableHandle? = null
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         try {
             hostnameConnection = openHostnameConnection(resolverUrl).apply {
-                configureVideoTrustedDnsBootstrapConnection(this)
+                configureVideoTrustedDnsBootstrapConnection(this, timeoutMillis)
             }
+            if (closeOnCancellation) hostnameCancellationHandle = closeHttpConnectionOnCancellation(hostnameConnection, kotlinx.coroutines.currentCoroutineContext())
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val responseCode = hostnameConnection.responseCode
             responseReceived = true
             if (responseCode !in 200..299) {
@@ -261,9 +288,11 @@ internal class TrustedVideoDnsResolver(
             if (resolved.isNotEmpty()) return@withContext resolved
             throw IOException("可信 DNS 主机名回退未返回可用 A 记录")
         } catch (error: Throwable) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (error is CancellationException) throw error
             lastError = IOException("可信 DNS 主机名回退失败", error)
         } finally {
+            hostnameCancellationHandle?.dispose()
             hostnameConnection?.disconnect()
         }
 
@@ -291,23 +320,30 @@ internal class TrustedVideoDnsResolver(
 internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDnsFallback {
     private val appContext = context.applicationContext
     private val addressCache = TrustedDnsAddressCache()
-    private val dnsResolver = TrustedVideoDnsResolver(
+    private val dnsResolver = newDnsResolver(TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS, false)
+    private val searchDnsResolver = newDnsResolver(SEARCH_CONNECT_TIMEOUT_MILLIS, true)
+
+    private fun newDnsResolver(timeoutMillis: Int, closeOnCancellation: Boolean) = TrustedVideoDnsResolver(
         openBootstrapConnection = { resolverUrl, bootstrapAddress ->
             TrustedAddressHttpsConnectionFactory(
                 "dns.alidns.com",
                 listOf(bootstrapAddress),
-                TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS,
+                timeoutMillis,
                 plainSocketFactory = ::createActiveNetworkSocket
             )(resolverUrl)
         },
         openHostnameConnection = { resolverUrl ->
             resolverUrl.openConnection() as java.net.HttpURLConnection
-        }
+        },
+        timeoutMillis = timeoutMillis,
+        closeOnCancellation = closeOnCancellation
     )
 
     override suspend fun preflight(url: String): TrustedDnsFallbackReason? = preflightSelection(url).fallbackReason
 
     override suspend fun preflightSelection(url: String): TrustedDnsAddressSelection = withContext(Dispatchers.IO) {
+        val requestContext = kotlinx.coroutines.currentCoroutineContext()
+        requestContext.ensureActive()
         val host = URI(url).host ?: return@withContext TrustedDnsAddressSelection(
             usableAddresses = emptyList(),
             rejectedAddressCount = 0,
@@ -316,6 +352,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         val network = appContext.getSystemService(ConnectivityManager::class.java).activeNetwork
         val addresses = runCatching { network?.getAllByName(host)?.toList() ?: InetAddress.getAllByName(host).toList() }
             .getOrDefault(emptyList())
+        requestContext.ensureActive()
         val initial = selectTrustedDnsAddresses(host, addresses)
         if (initial.usableAddresses.isEmpty() || initial.rejectedAddressCount == 0) {
             return@withContext initial
@@ -324,6 +361,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         // Only mixed answers need an active reachability check. Fully public answers stay on the
         // platform hostname/TLS path, while a mixed answer must not pin a dead public address.
         val reachable = selectReachableTrustedDnsAddresses(host, addresses) { address ->
+            requestContext.ensureActive()
             runCatching {
                 val socket = network?.socketFactory?.createSocket() ?: Socket()
                 socket.use {
@@ -343,8 +381,16 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
     override suspend fun postForm(url: String, fields: Map<String, String>): String =
         withTrustedClient(url) { it.postForm(url, fields) }
 
+    override suspend fun getForSearch(url: String): String = withTrustedClient(url, interactive = true) { it.get(url) }
+
+    override suspend fun postFormForSearch(url: String, fields: Map<String, String>): String =
+        withTrustedClient(url, interactive = true) { it.postForm(url, fields) }
+
     override suspend fun getUsingAddresses(url: String, addresses: List<InetAddress>): String =
         withSystemAddressClient(url, addresses) { it.get(url) }
+
+    override suspend fun getUsingAddressesForSearch(url: String, addresses: List<InetAddress>): String =
+        withSystemAddressClient(url, addresses, interactive = true) { it.get(url) }
 
     override suspend fun postFormUsingAddresses(
         url: String,
@@ -352,15 +398,22 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         addresses: List<InetAddress>
     ): String = withSystemAddressClient(url, addresses) { it.postForm(url, fields) }
 
-    private suspend fun <T> withTrustedClient(url: String, action: suspend (com.lovelyreader.source.HttpTextClient) -> T): T {
+    override suspend fun postFormUsingAddressesForSearch(
+        url: String,
+        fields: Map<String, String>,
+        addresses: List<InetAddress>
+    ): String = withSystemAddressClient(url, addresses, interactive = true) { it.postForm(url, fields) }
+
+    private suspend fun <T> withTrustedClient(url: String, interactive: Boolean = false, action: suspend (com.lovelyreader.source.HttpTextClient) -> T): T {
         val host = requireTrustedVideoHttpsUrl(url).toURI().host ?: throw UnknownHostException("无效片源主机")
-        val addresses = resolveWithAliDns(host)
+        val addresses = resolveWithAliDns(host, interactive)
         if (addresses.isEmpty()) throw TrustedDnsResolutionException("可信 DNS 未返回可用地址")
         return withAddressClient(
             url = url,
-            addresses = addresses,
-            connectTimeoutMillis = TRUSTED_TARGET_CONNECT_TIMEOUT_MILLIS,
-            readTimeoutMillis = TRUSTED_TARGET_READ_TIMEOUT_MILLIS,
+            addresses = if (interactive) addresses.take(SEARCH_MAX_ADDRESSES) else addresses,
+            connectTimeoutMillis = if (interactive) SEARCH_CONNECT_TIMEOUT_MILLIS else TRUSTED_TARGET_CONNECT_TIMEOUT_MILLIS,
+            readTimeoutMillis = if (interactive) SEARCH_READ_TIMEOUT_MILLIS else TRUSTED_TARGET_READ_TIMEOUT_MILLIS,
+            closeOnCancellation = interactive,
             plainSocketFactory = ::createActiveNetworkSocket,
             action = action
         )
@@ -369,6 +422,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
     private suspend fun <T> withSystemAddressClient(
         url: String,
         addresses: List<InetAddress>,
+        interactive: Boolean = false,
         action: suspend (com.lovelyreader.source.HttpTextClient) -> T
     ): T {
         val host = requireTrustedVideoHttpsUrl(url).toURI().host ?: throw UnknownHostException("无效片源主机")
@@ -376,9 +430,10 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         if (usableAddresses.isEmpty()) throw UnknownHostException("系统 DNS 未返回可用地址")
         return withAddressClient(
             url = url,
-            addresses = usableAddresses,
-            connectTimeoutMillis = SYSTEM_TARGET_CONNECT_TIMEOUT_MILLIS,
-            readTimeoutMillis = SYSTEM_TARGET_READ_TIMEOUT_MILLIS,
+            addresses = if (interactive) usableAddresses.take(SEARCH_MAX_ADDRESSES) else usableAddresses,
+            connectTimeoutMillis = if (interactive) SEARCH_CONNECT_TIMEOUT_MILLIS else SYSTEM_TARGET_CONNECT_TIMEOUT_MILLIS,
+            readTimeoutMillis = if (interactive) SEARCH_READ_TIMEOUT_MILLIS else SYSTEM_TARGET_READ_TIMEOUT_MILLIS,
+            closeOnCancellation = interactive,
             plainSocketFactory = ::createActiveNetworkSocket,
             action = action
         )
@@ -389,6 +444,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         addresses: List<InetAddress>,
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
+        closeOnCancellation: Boolean,
         plainSocketFactory: () -> Socket,
         action: suspend (com.lovelyreader.source.HttpTextClient) -> T
     ): T {
@@ -407,11 +463,13 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
                 connectTimeoutMillis = connectTimeoutMillis,
                 plainSocketFactory = plainSocketFactory
             ),
-            responseInspector = ::inspectVideoHttpResponse
+            responseInspector = ::inspectVideoHttpResponse,
+            closeConnectionOnCancellation = closeOnCancellation
         )
         return try {
             action(client)
         } catch (error: Throwable) {
+            if (closeOnCancellation) kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (error is CancellationException) throw error
             if (!isTransientVideoNetworkFailure(error)) throw error
             throw TrustedVideoTargetException("可信地址均不可达", error)
@@ -427,11 +485,15 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         const val SYSTEM_TARGET_READ_TIMEOUT_MILLIS = 20_000
         const val TRUSTED_TARGET_CONNECT_TIMEOUT_MILLIS = 8_000
         const val TRUSTED_TARGET_READ_TIMEOUT_MILLIS = 20_000
+        const val SEARCH_CONNECT_TIMEOUT_MILLIS = 3_000
+        const val SEARCH_READ_TIMEOUT_MILLIS = 6_000
+        const val SEARCH_MAX_ADDRESSES = 2
     }
 
-    private suspend fun resolveWithAliDns(host: String): List<InetAddress> {
+    private suspend fun resolveWithAliDns(host: String, interactive: Boolean): List<InetAddress> {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         addressCache.get(host)?.let { return it }
-        return dnsResolver.resolve(host).also { resolved ->
+        return (if (interactive) searchDnsResolver else dnsResolver).resolve(host).also { resolved ->
             addressCache.put(host, resolved)
         }
     }

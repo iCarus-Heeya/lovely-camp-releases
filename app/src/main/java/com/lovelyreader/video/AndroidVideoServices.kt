@@ -20,7 +20,18 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.net.Socket
 
-internal class VideoHttpResponseException(message: String) : IOException(message)
+internal class VideoHttpResponseException(
+    message: String,
+    val accessRestricted: Boolean = false
+) : IOException(message)
+
+internal fun requireSameOriginVideoSearchRedirect(currentUrl: String, nextUrl: String) {
+    val current = requireTrustedVideoHttpsUrl(currentUrl).toURI()
+    val next = requireTrustedVideoHttpsUrl(nextUrl).toURI()
+    require(current.host.equals(next.host, ignoreCase = true)) {
+        "搜索请求不允许跨源跳转"
+    }
+}
 
 /**
  * Mirrors the browser/update client's block-page guard without treating ordinary catalogue HTML
@@ -45,10 +56,13 @@ internal fun shouldRetryVideoHttpResponse(responseCode: Int, body: String): Bool
 internal fun inspectVideoHttpResponse(responseCode: Int, body: String) {
     if (responseCode !in 200..299) {
         val reason = if (shouldRetryVideoHttpResponse(responseCode, body)) "疑似网络拦截页" else "响应异常"
-        throw VideoHttpResponseException("追剧请求$reason：HTTP $responseCode")
+        throw VideoHttpResponseException(
+            "追剧请求$reason：HTTP $responseCode",
+            accessRestricted = responseCode in setOf(401, 403, 429, 451)
+        )
     }
     if (shouldRetryVideoHttpResponse(responseCode, body)) {
-        throw VideoHttpResponseException("追剧请求疑似网络拦截页")
+        throw VideoHttpResponseException("追剧请求疑似网络拦截页", accessRestricted = true)
     }
 }
 
@@ -65,8 +79,72 @@ class AndroidVideoPageFetcher(
     private val requestDiagnostics: VideoRequestDiagnostics = VideoRequestDiagnostics(),
     private val searchFormPageCache: VideoSearchFormPageCache = VideoSearchFormPageCache(),
     private val connectivityProbe: VideoHostConnectivityProbe = NoopVideoHostConnectivityProbe,
-    private val trustedDnsFallback: TrustedVideoDnsFallback = NoopTrustedVideoDnsFallback
+    private val trustedDnsFallback: TrustedVideoDnsFallback = NoopTrustedVideoDnsFallback,
+    private val interactiveSearchClient: HttpTextClient = HttpTextClient(
+        minimumIntervalMillis = 500,
+        connectTimeoutMillis = 4_000,
+        readTimeoutMillis = 6_000,
+        responseInspector = ::inspectVideoHttpResponse,
+        redirectInspector = ::requireSameOriginVideoSearchRedirect,
+        closeConnectionOnCancellation = true
+    )
 ) : VideoPageFetcher {
+    override fun searchRoutes(): VideoSearchRoutes = VideoSearchRoutes(
+        primary = object : VideoPageFetcher {
+            override suspend fun get(url: String): String {
+                requireTrustedVideoHttpsUrl(url)
+                searchFormPageCache.takeFresh(url)?.let { cached ->
+                    requestDiagnostics.record("GET", url, "复用刚验证的搜索首页")
+                    return cached
+                }
+                return searchSystemRequest("GET", url, null).also { searchFormPageCache.store(url, it) }
+            }
+
+            override suspend fun postForm(url: String, fields: Map<String, String>): String =
+                searchSystemRequest("POST", url, fields)
+        },
+        trusted = object : VideoPageFetcher {
+            override suspend fun get(url: String): String = searchTrustedRequest("GET", url, null)
+
+            override suspend fun postForm(url: String, fields: Map<String, String>): String =
+                searchTrustedRequest("POST", url, fields)
+        }
+    )
+
+    /** One system attempt only: the adapter reserves the remaining budget for the other route. */
+    private suspend fun searchSystemRequest(method: String, url: String, fields: Map<String, String>?): String {
+        requireTrustedVideoHttpsUrl(url)
+        return try {
+            val selection = trustedDnsFallback.preflightSelection(url)
+            if (selection.fallbackReason != null) throw java.net.UnknownHostException("系统 DNS 没有可达的安全地址")
+            val filtered = selection.usableAddresses.takeIf { selection.rejectedAddressCount > 0 && it.isNotEmpty() }
+            val page = when {
+                filtered != null && fields == null -> trustedDnsFallback.getUsingAddressesForSearch(url, filtered)
+                filtered != null -> trustedDnsFallback.postFormUsingAddressesForSearch(url, fields!!, filtered)
+                fields == null -> interactiveSearchClient.get(url)
+                else -> interactiveSearchClient.postForm(url, fields)
+            }
+            page.also { requestDiagnostics.record(method, url, pageKind(it)) }
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            requestDiagnostics.record(method, url, "普通搜索请求失败：${error.javaClass.simpleName}")
+            throw error
+        }
+    }
+
+    /** Bypass the homepage cache and use the existing verified, hostname-preserving HTTPS path. */
+    private suspend fun searchTrustedRequest(method: String, url: String, fields: Map<String, String>?): String {
+        requireTrustedVideoHttpsUrl(url)
+        return try {
+            val page = if (fields == null) trustedDnsFallback.getForSearch(url) else trustedDnsFallback.postFormForSearch(url, fields)
+            page.also { requestDiagnostics.record(method, url, "可信 DNS：${pageKind(it)}") }
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            requestDiagnostics.record(method, url, "可信 DNS 请求失败（${trustedVideoFailureStage(error)}）：${trustedVideoFailureType(error)}")
+            throw error
+        }
+    }
+
     override suspend fun get(url: String): String {
         requireTrustedVideoHttpsUrl(url)
         searchFormPageCache.takeFresh(url)?.let { cachedPage ->
@@ -94,6 +172,10 @@ class AndroidVideoPageFetcher(
     }
 
     fun diagnostics(): List<VideoRequestDiagnostic> = requestDiagnostics.snapshot()
+
+    fun recordSearchDiagnostic(url: String, detail: String) {
+        requestDiagnostics.record("搜索", url, detail)
+    }
 
     private suspend fun fetch(
         method: String,
@@ -331,7 +413,7 @@ internal suspend fun recordVideoRequestFailureDiagnostics(
     }
 }
 
-/** Debug-only UI consumes this in-memory, redacted and bounded request history. */
+/** All builds expose this in-memory, redacted and bounded request history. */
 data class VideoRequestDiagnostic(
     val method: String,
     val safeUrl: String,
@@ -340,15 +422,21 @@ data class VideoRequestDiagnostic(
     val displayText: String get() = "$method $safeUrl - $detail"
 }
 
-private const val VIDEO_DEBUG_BUILD_ID = "tlsdiag-20260829"
+fun videoDiagnosticsVersionLabel(versionName: String, versionCode: Long): String =
+    "版本 v$versionName ($versionCode)"
 
-fun videoDebugVersionLabel(versionName: String, versionCode: Long): String =
-    "调试包 v$versionName ($versionCode)"
-
-fun videoDebugBuildIdLabel(): String = "诊断构建 $VIDEO_DEBUG_BUILD_ID"
+fun videoDiagnosticsClipboardText(
+    versionName: String,
+    versionCode: Long,
+    diagnostics: List<VideoRequestDiagnostic>
+): String {
+    val events = diagnostics.joinToString("\n") { it.displayText }
+        .ifBlank { "尚未记录片源请求。请先搜索一次后再打开此处。" }
+    return "${videoDiagnosticsVersionLabel(versionName, versionCode)}\n$events"
+}
 
 /**
- * Keeps diagnostics useful without copying playback credentials into logs or the debug clipboard.
+ * Keeps diagnostics useful without copying playback credentials into logs or the clipboard.
  * Query strings, fragments, and all path segments are removed. Keeping only the origin prevents
  * short or encoded path tokens from leaking when a source uses an unconventional URL shape.
  */

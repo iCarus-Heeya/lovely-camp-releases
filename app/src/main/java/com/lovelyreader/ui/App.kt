@@ -148,7 +148,7 @@ fun LovelyReaderApp(
             rootResolver = DramaRootResolver {
                 VideoSiteResolver(videoPageFetcher, AndroidVideoRootStore(appContext)).resolve()
             },
-            siteAdapter = DefaultVideoSiteAdapter(videoPageFetcher),
+            siteAdapter = DefaultVideoSiteAdapter(videoPageFetcher, videoPageFetcher::recordSearchDiagnostic),
             library = VideoLibraryDramaStore(videoRepository),
             downloadEnqueuer = DramaDownloadEnqueuer(videoCoordinator::download)
         )
@@ -443,7 +443,7 @@ fun LovelyReaderApp(
                     // handed to the existing drama search flow.
                     dramaViewModel.search(intent.displayTitle)
                 },
-                debugDiagnostics = if (isDebugBuild) videoPageFetcher::diagnostics else null,
+                diagnosticsProvider = videoPageFetcher::diagnostics,
                 experienceSwitch = renderDramaHomeExperienceSwitch,
                 detailExperienceSwitch = renderDramaDetailExperienceSwitch,
                 onHomeBack = {

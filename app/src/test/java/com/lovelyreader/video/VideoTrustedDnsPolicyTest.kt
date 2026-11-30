@@ -13,6 +13,15 @@ import javax.net.ssl.SSLContext
 
 class VideoTrustedDnsPolicyTest {
     @Test
+    fun `interactive resolver can use a shorter bounded timeout without enabling redirects`() {
+        val connection = RecordingHttpURLConnection(URL("https://dns.alidns.com/resolve?name=video.example&type=A"))
+        configureVideoTrustedDnsBootstrapConnection(connection, timeoutMillis = 3_000)
+        assertEquals(3_000, connection.connectTimeout)
+        assertEquals(3_000, connection.readTimeout)
+        assertTrue(!connection.instanceFollowRedirects)
+    }
+
+    @Test
     fun `trusted resolver uses official bootstrap addresses without consulting the affected system DNS`() {
         assertEquals(listOf("223.5.5.5", "223.6.6.6"), trustedDnsBootstrapAddresses())
     }

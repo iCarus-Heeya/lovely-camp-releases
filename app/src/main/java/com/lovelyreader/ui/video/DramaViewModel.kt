@@ -9,6 +9,7 @@ import com.lovelyreader.video.VideoRootResolution
 import com.lovelyreader.video.VideoRootResolutionStatus
 import com.lovelyreader.video.VideoSiteAdapter
 import com.lovelyreader.video.VideoSiteResolver
+import com.lovelyreader.video.VideoSearchPageException
 import com.lovelyreader.video.VideoSiteRoot
 import com.lovelyreader.video.VideoSource
 import com.lovelyreader.video.VideoTitle
@@ -69,6 +70,13 @@ internal fun classifyDramaRequestError(error: Throwable): DramaRequestError = wh
         DramaRequestError.TargetTls
     isTransientVideoNetworkFailure(error) -> DramaRequestError.Network
     else -> DramaRequestError.Unavailable
+}
+
+/** Never silently start a different episode just because it occupies the same list index. */
+internal fun matchingPlaybackEpisode(current: VideoEpisode, candidates: List<VideoEpisode>): VideoEpisode? {
+    candidates.firstOrNull { it.label.trim().equals(current.label.trim(), ignoreCase = true) }?.let { return it }
+    val currentNumber = dramaEpisodeDisplayLabel(current.label).toLongOrNull() ?: return null
+    return candidates.firstOrNull { dramaEpisodeDisplayLabel(it.label).toLongOrNull() == currentNumber }
 }
 
 class VideoLibraryDramaStore(
@@ -190,7 +198,8 @@ class DramaViewModel(
     private var pendingSearchQuery: String? = null
     private var pendingTitle: VideoTitle? = null
     private var pendingSourceId: String? = null
-    private var pendingPlaybackPosition: Int? = null
+    private var pendingSourcePreservesPlayback = false
+    private var pendingPlaybackEpisode: VideoEpisode? = null
     private val unavailablePlaybackSources = linkedSetOf<String>()
     private var lastOpenedTitle: VideoTitle? = null
     private val scope: CoroutineScope
@@ -228,7 +237,10 @@ class DramaViewModel(
                 }
                 pendingSourceId?.let { sourceId ->
                     pendingSourceId = null
-                    _selectedTitle.value.detail?.sources?.firstOrNull { it.id == sourceId }?.let(::selectSource)
+                    val preservePlayback = pendingSourcePreservesPlayback
+                    pendingSourcePreservesPlayback = false
+                    _selectedTitle.value.detail?.sources?.firstOrNull { it.id == sourceId }
+                        ?.let { source -> selectSource(source, preservePlayback) }
                 }
             }
         }
@@ -275,7 +287,11 @@ class DramaViewModel(
                     onFailure = { error ->
                         val requestError = classifyDramaRequestError(error)
                         DramaSearchUiState(
-                            message = dramaRequestErrorCopy(requestError),
+                            message = if (error is VideoSearchPageException) {
+                                "搜索结果暂时无法确认，请重试"
+                            } else {
+                                dramaRequestErrorCopy(requestError)
+                            },
                             error = requestError,
                             canRetry = true
                         )
@@ -316,7 +332,8 @@ class DramaViewModel(
         _selectedSource.value = null
         _sourceEpisodes.value = emptyList()
         _selectedEpisodeIds.value = emptySet()
-        pendingPlaybackPosition = null
+        pendingPlaybackEpisode = null
+        pendingSourcePreservesPlayback = false
         unavailablePlaybackSources.clear()
         closePlayback()
         if (root == null && rootStatus.value.isRefreshing) {
@@ -392,6 +409,7 @@ class DramaViewModel(
         val adapter = siteAdapter
         val request = ++episodesRequest
         pendingSourceId = null
+        pendingSourcePreservesPlayback = false
         library.selectSource(detail.title.id, source.id)
         _selectedSource.value = source
         if (!preservePlayback) unavailablePlaybackSources.remove(source.id)
@@ -400,11 +418,12 @@ class DramaViewModel(
         if (preservePlayback) {
             playbackRequest++
         } else {
-            pendingPlaybackPosition = null
+            pendingPlaybackEpisode = null
             closePlayback()
         }
         if (root == null && rootStatus.value.isRefreshing) {
             pendingSourceId = source.id
+            pendingSourcePreservesPlayback = preservePlayback
             _selectedTitle.value = _selectedTitle.value.copy(
                 isLoading = true,
                 message = "正在连接片源后加载选集…",
@@ -414,6 +433,10 @@ class DramaViewModel(
             return
         }
         if (root == null || adapter == null) {
+            if (preservePlayback) {
+                pendingPlaybackEpisode = null
+                _playback.value = _playback.value.copy(isLoading = false, message = "片源尚未就绪，请重试或选择其他片源。")
+            }
             _selectedTitle.value = _selectedTitle.value.copy(
                 isLoading = false,
                 message = "片源尚未就绪，暂时无法加载选集",
@@ -442,29 +465,30 @@ class DramaViewModel(
                             canRetry = false
                         )
                         if (preservePlayback) {
-                            val pendingPosition = pendingPlaybackPosition
-                            val replacement = pendingPosition?.let { position ->
-                                matchingEpisodes.firstOrNull { it.position == position }
-                                    ?: matchingEpisodes.firstOrNull()
-                            }
-                            pendingPlaybackPosition = null
-                            if (replacement != null) {
-                                openEpisode(replacement)
-                            } else {
-                                _playback.value = _playback.value.copy(
-                                    isLoading = false,
-                                    message = "该片源没有对应剧集，请返回选集后手动选择。"
-                                )
+                            val pendingEpisode = pendingPlaybackEpisode
+                            pendingPlaybackEpisode = null
+                            if (pendingEpisode != null) {
+                                val replacement = matchingPlaybackEpisode(pendingEpisode, matchingEpisodes)
+                                if (replacement != null) {
+                                    openEpisode(replacement)
+                                } else {
+                                    _playback.value = _playback.value.copy(
+                                        isLoading = false,
+                                        message = "当前片源没有找到相同集数，请在下方手动选择。"
+                                    )
+                                }
                             }
                         }
                     },
                     onFailure = { error ->
                         if (preservePlayback) {
-                            pendingPlaybackPosition = null
-                            _playback.value = _playback.value.copy(
-                                isLoading = false,
-                                message = "切换片源失败，请返回选集重试。"
-                            )
+                            if (pendingPlaybackEpisode != null) {
+                                pendingPlaybackEpisode = null
+                                _playback.value = _playback.value.copy(
+                                    isLoading = false,
+                                    message = "切换片源失败，请重试或选择其他片源。"
+                                )
+                            }
                         }
                         val requestError = classifyDramaRequestError(error)
                         _selectedTitle.value = _selectedTitle.value.copy(
@@ -495,7 +519,6 @@ class DramaViewModel(
         val detail = selectedTitle.value.detail ?: return false
         val current = selectedSource.value ?: return false
         val episode = playback.value.episode ?: return false
-        unavailablePlaybackSources += current.id
         val currentIndex = detail.sources.indexOfFirst { it.id == current.id }
         val candidates = if (currentIndex >= 0) {
             detail.sources.drop(currentIndex + 1) + detail.sources.take(currentIndex)
@@ -503,14 +526,40 @@ class DramaViewModel(
             detail.sources
         }.filter { it.id != current.id && it.id !in unavailablePlaybackSources }
         val next = candidates.firstOrNull() ?: return false
-        pendingPlaybackPosition = episode.position
+        unavailablePlaybackSources += current.id
+        return beginPlaybackSourceSwitch(next, episode)
+    }
+
+    /** Explicit in-player source selection does not mark the old source as failed. */
+    fun selectPlaybackSource(source: VideoSource): Boolean {
+        val detail = selectedTitle.value.detail ?: return false
+        val current = selectedSource.value ?: return false
+        val episode = playback.value.episode ?: return false
+        if (source.id == current.id || source.titleId != detail.title.id || detail.sources.none { it.id == source.id }) return false
+        unavailablePlaybackSources.remove(source.id)
+        return beginPlaybackSourceSwitch(source, episode)
+    }
+
+    private fun beginPlaybackSourceSwitch(source: VideoSource, episode: VideoEpisode): Boolean {
+        pendingPlaybackEpisode = episode
         _playback.value = playback.value.copy(
             media = null,
             isLoading = true,
-            message = "正在切换到 ${next.label}…"
+            message = "正在切换到 ${source.label}…"
         )
-        selectSource(next, preservePlayback = true)
+        selectSource(source, preservePlayback = true)
         return true
+    }
+
+    /** Retry either the selected episode or a source switch that could not load its episodes. */
+    fun retryPlayback() {
+        val episode = playback.value.episode ?: return
+        val source = selectedSource.value ?: return
+        if (episode.sourceId == source.id && sourceEpisodes.value.any { it.id == episode.id }) {
+            openEpisode(episode)
+        } else {
+            beginPlaybackSourceSwitch(source, episode)
+        }
     }
 
     /** Retries loading episodes for the currently selected source. */
@@ -576,7 +625,7 @@ class DramaViewModel(
                     titleName = titleName,
                     episode = episode,
                     posterUrl = posterUrl,
-                    message = "${dramaRequestErrorCopy(requestError)}，请返回选集后重试或切换片源。"
+                    message = dramaRequestErrorCopy(requestError)
                 )
             } else if (media == null) {
                 library.recordSourceResult(selectedTitle.value.detail?.title?.id ?: return@launch, source.id, success = false)
@@ -584,7 +633,7 @@ class DramaViewModel(
                     titleName = titleName,
                     episode = episode,
                     posterUrl = posterUrl,
-                    message = "该播放源没有提供可公开播放的媒体地址。请返回选集后尝试其他播放源。"
+                    message = "当前片源没有可播放的地址，可以重试或选择其他片源。"
                 )
             } else {
                 unavailablePlaybackSources.remove(source.id)
@@ -598,6 +647,8 @@ class DramaViewModel(
 
     fun closePlayback() {
         playbackRequest++
+        pendingPlaybackEpisode = null
+        pendingSourcePreservesPlayback = false
         _playback.value = DramaPlaybackUiState()
     }
 

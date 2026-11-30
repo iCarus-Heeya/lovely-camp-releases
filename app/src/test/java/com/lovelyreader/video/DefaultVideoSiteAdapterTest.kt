@@ -12,6 +12,33 @@ class DefaultVideoSiteAdapterTest {
     private val root = VideoSiteRoot("https://video.example", validatedAtMillis = 1)
 
     @Test
+    fun `search diagnostics distinguish an unrecognised form from an empty result`() = runTest {
+        val events = mutableListOf<String>()
+        val noFormFetcher = FakePageFetcher(mapOf(root.url to "<html><body>Unavailable</body></html>"))
+
+        val noFormResult = DefaultVideoSiteAdapter(noFormFetcher) { _, detail -> events += detail }
+            .search(root, "private-title")
+
+        assertTrue(noFormResult.isEmpty())
+        assertEquals(listOf("首页没有可识别的搜索入口"), events)
+        assertTrue(noFormFetcher.formRequests.isEmpty())
+
+        events.clear()
+        val searchUrl = "${root.url}/find"
+        val emptyFetcher = FakePageFetcher(
+            responses = mapOf(root.url to "<form action=\"/find\" method=\"post\"><input name=\"q\"></form>"),
+            formResponses = mapOf(FormRequest(searchUrl, mapOf("q" to "private-title")) to "<p>0 results</p>")
+        )
+
+        val emptyResult = DefaultVideoSiteAdapter(emptyFetcher) { _, detail -> events += detail }
+            .search(root, "private-title")
+
+        assertTrue(emptyResult.isEmpty())
+        assertEquals(listOf("已识别搜索入口", "搜索结果页识别到 0 条剧集"), events)
+        assertFalse(events.joinToString().contains("private-title"))
+    }
+
+    @Test
     fun `search reads title cards from the root exposed GET search form`() = runTest {
         val fetcher = FakePageFetcher(
             mapOf(
