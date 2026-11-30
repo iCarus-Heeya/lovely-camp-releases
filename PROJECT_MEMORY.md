@@ -1,12 +1,13 @@
 # Project Memory
 
-## 2026-12-01 — v0.9.43+130 播放页切源与状态提示（正式发布进行中）
+## 2026-12-01 — v0.9.43+130 播放页切源与状态提示（公开发布完成）
 
 - 用户表示上一版家庭 Wi-Fi 搜索“好像解决了”，属初步反馈；未把该反馈扩展为所有片源和播放器链路均通过。
 - 播放页常驻来源选择，切源时按名称或集数匹配原集，无匹配提示手动选集；来源加载失败可原地重试，旧响应和退出播放后的迟到结果不应启动旧播放。站内和 Media3 播放增加加载/超时/错误提示，站内切走时暂停旧 WebView。
 - 本地 Android JVM 636 tests、0 failures、0 errors、8 skipped；Debug/Release assemble 和 Release lintVital 通过；两包 `com.lovelyreader`、0.9.43/130、v2 单签名和 zipalign 通过。
 - 根目录 Debug SHA-256 `B74B744E59C4C6959CFA390BEF080CF0DAC93ACF386D89492C678989D4101055`，Release SHA-256 `2A4E7AF0AFB95DD4C6C154ED74D4C6DE8DE0B07BE810DAE4EF8609AC01CB46D1`；候选和 MuMu 隔离视觉证据见 `../artifacts/candidates/20261201-player-v0.9.43/`。
-- 当前仍在最终视觉核验和正式发布流程；在 GitHub Latest、下载资产及摘要完成核验前不得写成已公开发布。第三方 iframe 里的不可观测播放失败和用户鸿蒙真机仍为限制。
+- 已完成公开发布：源码提交 `2b08920f050a8f2263fc2191bf9cd4708311eaf7`、精确注释标签 `v0.9.43+130`，GitHub Actions `46466417363` 成功；[Latest Release](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.9.43%2B130) 与实际下载的 [APK](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/download/v0.9.43%2B130/lovely-camp-v0.9.43.apk) 已核验。公开 APK SHA-256 `B31ED3DF0D8F47D8CBF8AEC75382DD9FD558C6B70C9EDDC233D2D5E051041ED5`，与更新清单和 GitHub digest 一致；版本、签名证书及 zipalign 均通过。
+- MuMu 独立 Debug 测试包验证加载、超时、直链错误及换源；独立 Release 测试包确认诊断入口。第三方 iframe 里的不可观测播放失败和用户鸿蒙真机仍为限制。
 
 ## 2026-11-30 — v0.9.42+129 家庭 Wi-Fi 搜索恢复（本地候选）
 
