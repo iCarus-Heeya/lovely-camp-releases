@@ -1,0 +1,53 @@
+name: Publish ranking feed
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish-ranking-feed.yml"
+      - "ranking-service/fetch_tvmaze_snapshot.py"
+      - "ranking-service/publish_ranking_feed.py"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ranking-feed
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout feed builder
+        uses: actions/checkout@v4
+
+      - name: Refresh the TVmaze schedule snapshot
+        run: |
+          python3 ranking-service/fetch_tvmaze_snapshot.py --output "$RUNNER_TEMP/tvmaze-src"
+          python3 ranking-service/publish_ranking_feed.py \
+            --source-policy tvmaze-only \
+            --source-index "$RUNNER_TEMP/tvmaze-src/catalog-index.json" \
+            --source-items "$RUNNER_TEMP/tvmaze-src/items.ndjson" \
+            --output "$RUNNER_TEMP/ranking-feed"
+
+      - name: Publish dedicated ranking-feed branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin ranking-feed >/dev/null 2>&1; then
+            git fetch origin ranking-feed:ranking-feed
+            git switch ranking-feed
+          else
+            git switch --orphan ranking-feed
+          fi
+          mkdir -p v1
+          cp -R "$RUNNER_TEMP/ranking-feed/." v1/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- v1
+          git commit -m "data: publish ranking feed from $GITHUB_SHA"
+          git push origin HEAD:ranking-feed
