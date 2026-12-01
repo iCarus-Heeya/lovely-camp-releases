@@ -1,11 +1,12 @@
 # Project Memory
 
-## 2026-12-01 — v0.9.44+131 投屏换集与追剧历史（本地签名候选）
+## 2026-12-01 — v0.9.44+131 投屏换集与追剧历史（公开发布完成）
 
 - 投屏交接暂停手机本地播放器，电视报告播放后显示“已投屏”；同一电视手动换集，开启电视自动连播后按当前媒体结束状态推进。开关默认关闭，保存在本机。
 - 搜索历史只记录提交的词，去重后保存最多 12 条。追剧首页保留主续看和最多四条小卡，读取既有单条历史。恢复走正常剧集定位流程。
 - 648 项 JVM 测试，0 失败、0 错误、8 跳过；Debug/Release assemble 和 Release lintVital 通过。根目录 v0.9.44 签名构件身份、证书及 zipalign 通过；SHA-256 和证据参见 `../artifacts/candidates/20261201-tv-continuity-v0.9.44/`。
-- MuMu 独立测试包验证本地 Media3 暂停和模拟 DLNA 的手动及自动连播，也验证搜索历史标签和较早记录的恢复入口。真实鸿蒙、Google Cast、DLNA 电视与第三方片源仍待现场验收。本轮未上传云端。
+- MuMu 独立测试包验证本地 Media3 暂停和模拟 DLNA 的手动及自动连播，也验证搜索历史标签和较早记录的恢复入口。真实鸿蒙、Google Cast、DLNA 电视与第三方片源仍待现场验收。
+- 发布提交 `169304f2b5d2f80782f82da7a78377bea1243b2b` 已推送至 `main`，注释标签 `v0.9.44+131` 指向该提交。[云端构建 46657644762](https://github.com/iCarus-Heeya/lovely-camp-releases/actions/runs/46657644762) 成功。[正式发布页](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.9.44%2B131) 已核验为 Latest。公开 APK 实际下载为 99,526,400 bytes，SHA-256 `67256608dbed1ca45892cba3c0d05f9ce3de4cb4e1e532c2bbbdc50988c55676`，与更新清单和 GitHub 资产一致。包版本、原证书 v2 单签名和 zipalign 通过。
 
 ## 2026-12-01 — v0.9.43+130 播放页切源与状态提示（公开发布完成）
 
