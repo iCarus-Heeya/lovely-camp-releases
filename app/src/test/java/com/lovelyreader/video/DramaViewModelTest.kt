@@ -283,6 +283,62 @@ class DramaViewModelTest {
     }
 
     @Test
+    fun `deliberate search records once while retry and root continuation do not duplicate it`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val library = FakeLibrary()
+        val viewModel = DramaViewModel(
+            rootResolver = FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok")),
+            siteAdapter = FakeAdapter(VideoTitleDetail(title, emptyList()), emptyMap(), remainingSearchFailures = 1),
+            library = library,
+            downloadEnqueuer = FakeDownloadEnqueuer(),
+            coroutineScope = this
+        )
+
+        advanceUntilIdle()
+        viewModel.search("  Drama  ")
+        advanceUntilIdle()
+        assertEquals(listOf("Drama"), library.recordedSearchQueries)
+        assertEquals(listOf("Drama"), viewModel.searchHistory.value)
+
+        viewModel.retrySearch()
+        advanceUntilIdle()
+        assertEquals(listOf("Drama"), library.recordedSearchQueries)
+    }
+
+    @Test
+    fun `pending resume keeps the selected older entry instead of reading latest history`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/drama")
+        val source = VideoSource("source", title.id, "Source")
+        val first = VideoEpisode("episode-1", source.id, "Episode 1", "https://video.example/episode/1", 1, title.id)
+        val second = VideoEpisode("episode-2", source.id, "Episode 2", "https://video.example/episode/2", 2, title.id)
+        val resolution = CompletableDeferred<VideoRootResolution>()
+        val firstRecent = VideoRecentViewing(title.id, title.name, source.id, first.id, 0L, 20L, title.detailUrl, first.label)
+        val secondRecent = VideoRecentViewing(title.id, title.name, source.id, second.id, 0L, 10L, title.detailUrl, second.label)
+        val library = FakeLibrary().apply {
+            recent = firstRecent
+            history = listOf(firstRecent, secondRecent)
+        }
+        val viewModel = DramaViewModel(
+            rootResolver = DramaRootResolver { resolution.await() },
+            siteAdapter = FakeAdapter(
+                VideoTitleDetail(title, listOf(source)),
+                mapOf(source.id to listOf(first, second)),
+                mapOf(first.id to VideoMediaLink("https://media.example/1.m3u8"), second.id to VideoMediaLink("https://media.example/2.m3u8"))
+            ),
+            library = library,
+            downloadEnqueuer = FakeDownloadEnqueuer(),
+            coroutineScope = this
+        )
+
+        viewModel.resumeViewing(secondRecent)
+        library.recent = firstRecent
+        resolution.complete(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok"))
+        advanceUntilIdle()
+
+        assertEquals(second, viewModel.playback.value.episode)
+    }
+
+    @Test
     fun `search timeout becomes a retryable network error instead of hanging`() = runTest {
         val title = VideoTitle("drama", "Drama", "https://video.example/drama")
         val viewModel = DramaViewModel(
@@ -793,6 +849,9 @@ class DramaViewModelTest {
         private val downloads = mutableListOf<VideoDownloadTask>()
         var recentEpisodeId: String? = null
         var recent: VideoRecentViewing? = null
+        var history: List<VideoRecentViewing> = emptyList()
+        val recordedSearchQueries = mutableListOf<String>()
+        private val storedSearchHistory = mutableListOf<String>()
 
         override fun selectedSourceId(titleId: String): String? = selectedSources[titleId]
         override fun selectSource(titleId: String, sourceId: String) { selectedSources[titleId] = sourceId }
@@ -802,6 +861,14 @@ class DramaViewModelTest {
         override fun recentViewing(): VideoRecentViewing? = recent ?: recentEpisodeId?.let { episodeId ->
             VideoRecentViewing("drama", "Drama", "source", episodeId, 0L, 0L)
         }
+        override fun recentViewingHistory(): List<VideoRecentViewing> = history.ifEmpty { recentViewing()?.let(::listOf).orEmpty() }
+        override fun recordSearchQuery(query: String) {
+            recordedSearchQueries += query
+            storedSearchHistory.removeAll { it.equals(query, ignoreCase = true) }
+            storedSearchHistory.add(0, query)
+        }
+        override fun searchHistory(): List<String> = storedSearchHistory.toList()
+        override fun clearSearchHistory() = storedSearchHistory.clear()
         override fun recordSourceResult(titleId: String, sourceId: String, success: Boolean) = Unit
         override fun orderSources(titleId: String, sources: List<VideoSource>): List<VideoSource> = sources
         override fun enqueueDownload(titleId: String, sourceId: String, episodeId: String, directUrl: String): VideoDownloadTask {

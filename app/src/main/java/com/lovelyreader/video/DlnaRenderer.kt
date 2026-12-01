@@ -1,6 +1,8 @@
 package com.lovelyreader.video
 
 import org.w3c.dom.Element
+import org.xml.sax.InputSource
+import java.io.StringReader
 import java.net.URI
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -33,10 +35,7 @@ internal fun dlnaDescriptionUrlFromSsdp(response: String): String? =
         ?.takeIf { runCatching { URI(it).isAbsolute }.getOrDefault(false) }
 
 internal fun parseDlnaRendererDescription(descriptionUrl: String, xml: String): DlnaRenderer? = runCatching {
-    val document = DocumentBuilderFactory.newInstance().apply {
-        isNamespaceAware = false
-    }.newDocumentBuilder().parse(xml.byteInputStream())
-    val root = document.documentElement
+    val root = parseDlnaXml(xml, namespaceAware = false)
     val base = root.childText("URLBase")?.trim()?.takeIf(String::isNotBlank) ?: descriptionUrl
     root.getElementsByTagName("device").asElementSequence().toList().asReversed()
         .firstNotNullOfOrNull { device -> device.toDlnaRenderer(base) }
@@ -70,11 +69,16 @@ private fun org.w3c.dom.NodeList.asElementSequence(): Sequence<Element> = sequen
     }
 }
 
-internal fun dlnaSetTransportUriRequest(mediaUrl: String): String = """
+private const val DEFAULT_DLNA_AVTRANSPORT_SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
+
+internal fun dlnaSetTransportUriRequest(
+    mediaUrl: String,
+    serviceType: String = DEFAULT_DLNA_AVTRANSPORT_SERVICE
+): String = """
     <?xml version="1.0" encoding="utf-8"?>
     <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
       <s:Body>
-        <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+        <u:SetAVTransportURI xmlns:u="${serviceType.xmlEscape()}">
           <InstanceID>0</InstanceID>
           <CurrentURI>${mediaUrl.xmlEscape()}</CurrentURI>
           <CurrentURIMetaData></CurrentURIMetaData>
@@ -83,10 +87,130 @@ internal fun dlnaSetTransportUriRequest(mediaUrl: String): String = """
     </s:Envelope>
 """.trimIndent()
 
-internal fun dlnaPlayRequest(): String = """
+/** SOAP body for the AVTransport status used by the sender's completion watcher. */
+internal fun dlnaGetTransportInfoRequest(
+    serviceType: String = DEFAULT_DLNA_AVTRANSPORT_SERVICE
+): String = """
     <?xml version="1.0" encoding="utf-8"?>
     <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-      <s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+      <s:Body><u:GetTransportInfo xmlns:u="${serviceType.xmlEscape()}">
+        <InstanceID>0</InstanceID>
+      </u:GetTransportInfo></s:Body>
+    </s:Envelope>
+""".trimIndent()
+
+/** SOAP body for the AVTransport position used to verify a natural end. */
+internal fun dlnaGetPositionInfoRequest(
+    serviceType: String = DEFAULT_DLNA_AVTRANSPORT_SERVICE
+): String = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+      <s:Body><u:GetPositionInfo xmlns:u="${serviceType.xmlEscape()}">
+        <InstanceID>0</InstanceID>
+      </u:GetPositionInfo></s:Body>
+    </s:Envelope>
+""".trimIndent()
+
+internal fun dlnaStopRequest(
+    serviceType: String = DEFAULT_DLNA_AVTRANSPORT_SERVICE
+): String = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+      <s:Body><u:Stop xmlns:u="${serviceType.xmlEscape()}">
+        <InstanceID>0</InstanceID>
+      </u:Stop></s:Body>
+    </s:Envelope>
+""".trimIndent()
+
+internal data class DlnaPlaybackStatus(
+    val transportState: String?,
+    val trackUri: String?,
+    val relativePositionMs: Long?,
+    val trackDurationMs: Long?,
+    val transportStatus: String? = null
+)
+
+/** Parse the small, vendor-independent subset of GetTransportInfo/GetPositionInfo responses. */
+internal fun parseDlnaPlaybackStatus(
+    transportInfoXml: String,
+    positionInfoXml: String
+): DlnaPlaybackStatus {
+    val transport = runCatching { parseDlnaXml(transportInfoXml) }.getOrNull()
+    val position = runCatching { parseDlnaXml(positionInfoXml) }.getOrNull()
+    return DlnaPlaybackStatus(
+        transportState = transport?.dlnaXmlValue("CurrentTransportState")?.uppercase(),
+        trackUri = position?.dlnaXmlValue("TrackURI"),
+        relativePositionMs = dlnaClockToMillis(position?.dlnaXmlValue("RelTime")),
+        trackDurationMs = dlnaClockToMillis(position?.dlnaXmlValue("TrackDuration")),
+        transportStatus = transport?.dlnaXmlValue("CurrentTransportStatus")?.uppercase()
+    )
+}
+
+/** A receiver has to report the same URI and a near-end position before auto-advance is allowed. */
+internal fun isVerifiedDlnaNaturalEnd(
+    status: DlnaPlaybackStatus,
+    targetUrl: String,
+    hadPlayingState: Boolean,
+    lastPlayingStatus: DlnaPlaybackStatus? = null
+): Boolean {
+    if (!hadPlayingState || status.transportState != "STOPPED" || status.transportStatus == "ERROR_OCCURRED") return false
+    if (!dlnaMediaUrisMatch(status.trackUri, targetUrl)) return false
+    val duration = status.trackDurationMs ?: return false
+    val position = status.relativePositionMs ?: return false
+    if (duration <= 0L || position < 0L) return false
+    val exactPosition = position > 0L && position >= duration - 1_000L
+    if (exactPosition) return true
+
+    // A number of televisions reset RelTime to zero as soon as they enter
+    // STOPPED. Accept that shape only when the last matching PLAYING sample
+    // had already reached the reported duration, which avoids treating a
+    // user-initiated stop near the end as an automatic-next signal.
+    val last = lastPlayingStatus ?: return false
+    val lastDuration = last.trackDurationMs ?: return false
+    val lastPosition = last.relativePositionMs ?: return false
+    return last.transportState == "PLAYING" &&
+        dlnaMediaUrisMatch(last.trackUri, targetUrl) &&
+        lastDuration > 0L && lastPosition >= lastDuration
+}
+
+internal fun dlnaMediaUrisMatch(first: String?, second: String): Boolean {
+    if (first.isNullOrBlank() || second.isBlank()) return false
+    val left = runCatching { URI(first.trim()).normalize().toString() }.getOrDefault(first.trim())
+    val right = runCatching { URI(second.trim()).normalize().toString() }.getOrDefault(second.trim())
+    return left == right
+}
+
+private fun parseDlnaXml(xml: String, namespaceAware: Boolean = true): Element {
+    // Android's DOM factory does not implement every JAXP feature. Reject DTDs
+    // before parsing the already decoded XML so no external entities are loaded.
+    require(!xml.contains("<!DOCTYPE"))
+    return DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = namespaceAware
+    }.newDocumentBuilder().parse(InputSource(StringReader(xml))).documentElement
+}
+
+private fun Element.dlnaXmlValue(name: String): String? {
+    val nodes = getElementsByTagNameNS("*", name)
+    val text = if (nodes.length == 0) getElementsByTagName(name).item(0)?.textContent else nodes.item(0)?.textContent
+    return text?.trim()?.takeIf(String::isNotBlank)
+}
+
+private fun dlnaClockToMillis(raw: String?): Long? {
+    val value = raw?.trim()?.takeIf { it.matches(Regex("\\d{1,3}:\\d{2}:\\d{2}(?:\\.\\d+)?")) } ?: return null
+    val pieces = value.split(':')
+    val hours = pieces[0].toLongOrNull() ?: return null
+    val minutes = pieces[1].toLongOrNull() ?: return null
+    val seconds = pieces[2].toDoubleOrNull() ?: return null
+    if (minutes !in 0..59 || seconds < 0.0 || seconds >= 60.0) return null
+    return ((hours * 3_600L + minutes * 60L) * 1_000L + (seconds * 1_000.0).toLong())
+}
+
+internal fun dlnaPlayRequest(
+    serviceType: String = DEFAULT_DLNA_AVTRANSPORT_SERVICE
+): String = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+      <s:Body><u:Play xmlns:u="${serviceType.xmlEscape()}">
         <InstanceID>0</InstanceID><Speed>1</Speed>
       </u:Play></s:Body>
     </s:Envelope>

@@ -1,5 +1,7 @@
 package com.lovelyreader.ui.video
 
+import com.lovelyreader.video.VideoRecentViewing
+
 internal enum class DramaStatus {
     RootUnavailable,
     Searching,
@@ -58,6 +60,13 @@ internal fun recentEpisodeDisplayLabel(episodeId: String): String {
         ?.groupValues
         ?.getOrNull(1)
     return number?.let { "第${it.toIntOrNull() ?: it}集" } ?: "上次选集"
+}
+
+internal fun recentViewingEpisodeLabel(recent: VideoRecentViewing): String {
+    val label = recent.episodeLabel?.trim()?.takeIf { it.isNotEmpty() && "://" !in it }
+        ?: return recentEpisodeDisplayLabel(recent.episodeId)
+    val number = dramaEpisodeDisplayLabel(label).toLongOrNull()
+    return number?.let { "第${it}集" } ?: label.take(60)
 }
 
 private val compactEpisodeNumberPattern = Regex(

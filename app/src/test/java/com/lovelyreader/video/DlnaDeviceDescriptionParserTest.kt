@@ -1,7 +1,9 @@
 package com.lovelyreader.video
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DlnaDeviceDescriptionParserTest {
@@ -106,5 +108,111 @@ class DlnaDeviceDescriptionParserTest {
             "收到 2 个设备响应，但没有发现可用的 DLNA 播放服务。",
             dlnaDiscoveryMessage(locationCount = 2, rendererCount = 0)
         )
+    }
+
+    @Test
+    fun `parses renderer transport state and position`() {
+        val status = parseDlnaPlaybackStatus(
+            transportInfoXml = """
+                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+                  <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+                    <CurrentTransportState>PLAYING</CurrentTransportState>
+                    <CurrentTransportStatus>ERROR_OCCURRED</CurrentTransportStatus>
+                  </u:GetTransportInfoResponse>
+                </s:Body></s:Envelope>
+            """.trimIndent(),
+            positionInfoXml = """
+                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+                  <u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+                    <TrackDuration>00:10:00</TrackDuration>
+                    <RelTime>00:02:03.500</RelTime>
+                    <TrackURI>https://media.example.com/episode.mp4</TrackURI>
+                  </u:GetPositionInfoResponse>
+                </s:Body></s:Envelope>
+            """.trimIndent()
+        )
+
+        assertEquals("PLAYING", status.transportState)
+        assertEquals("ERROR_OCCURRED", status.transportStatus)
+        assertEquals("https://media.example.com/episode.mp4", status.trackUri)
+        assertEquals(123_500L, status.relativePositionMs)
+        assertEquals(600_000L, status.trackDurationMs)
+    }
+
+    @Test
+    fun `natural end requires matching uri prior playing and near duration`() {
+        val ended = DlnaPlaybackStatus(
+            transportState = "STOPPED",
+            trackUri = "https://media.example.com/series/../episode.mp4",
+            relativePositionMs = 599_000L,
+            trackDurationMs = 600_000L
+        )
+
+        assertTrue(isVerifiedDlnaNaturalEnd(ended, "https://media.example.com/episode.mp4", hadPlayingState = true))
+        assertFalse(isVerifiedDlnaNaturalEnd(ended, "https://media.example.com/other.mp4", hadPlayingState = true))
+        assertFalse(isVerifiedDlnaNaturalEnd(ended, "https://media.example.com/episode.mp4", hadPlayingState = false))
+        assertFalse(isVerifiedDlnaNaturalEnd(
+            ended.copy(transportStatus = "ERROR_OCCURRED"),
+            "https://media.example.com/episode.mp4",
+            hadPlayingState = true
+        ))
+    }
+
+    @Test
+    fun `natural end can handle a receiver resetting position after a completed play`() {
+        val stoppedWithResetPosition = DlnaPlaybackStatus(
+            transportState = "STOPPED",
+            trackUri = "https://media.example.com/episode.mp4",
+            relativePositionMs = 0L,
+            trackDurationMs = 600_000L
+        )
+        val lastPlayingAtEnd = DlnaPlaybackStatus(
+            transportState = "PLAYING",
+            trackUri = "https://media.example.com/episode.mp4",
+            relativePositionMs = 600_000L,
+            trackDurationMs = 600_000L
+        )
+        val lastPlayingNearEnd = lastPlayingAtEnd.copy(relativePositionMs = 599_000L)
+
+        assertTrue(
+            isVerifiedDlnaNaturalEnd(
+                stoppedWithResetPosition,
+                "https://media.example.com/episode.mp4",
+                hadPlayingState = true,
+                lastPlayingStatus = lastPlayingAtEnd
+            )
+        )
+        assertFalse(
+            isVerifiedDlnaNaturalEnd(
+                stoppedWithResetPosition,
+                "https://media.example.com/episode.mp4",
+                hadPlayingState = true,
+                lastPlayingStatus = lastPlayingNearEnd
+            )
+        )
+    }
+
+    @Test
+    fun `early stop does not trigger automatic next episode`() {
+        assertFalse(
+            isVerifiedDlnaNaturalEnd(
+                DlnaPlaybackStatus(
+                    transportState = "STOPPED",
+                    trackUri = "https://media.example.com/episode.mp4",
+                    relativePositionMs = 90_000L,
+                    trackDurationMs = 600_000L
+                ),
+                "https://media.example.com/episode.mp4",
+                hadPlayingState = true
+            )
+        )
+    }
+
+    @Test
+    fun `status and stop requests target AVTransport instance`() {
+        assertTrue(dlnaGetTransportInfoRequest().contains("<u:GetTransportInfo"))
+        assertTrue(dlnaGetPositionInfoRequest().contains("<u:GetPositionInfo"))
+        assertTrue(dlnaStopRequest().contains("<u:Stop"))
+        assertTrue(dlnaGetTransportInfoRequest().contains("<InstanceID>0</InstanceID>"))
     }
 }

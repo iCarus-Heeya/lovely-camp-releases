@@ -21,16 +21,16 @@ class AndroidVideoPersistence(context: Context) : VideoLibraryPersistence {
 
     private fun encode(snapshot: VideoLibrarySnapshot): JSONObject = JSONObject().apply {
         snapshot.recentViewing?.let { recent ->
-            put("recent", JSONObject().apply {
-                put("titleId", recent.titleId)
-                put("titleName", recent.titleName)
-                put("sourceId", recent.sourceId)
-                put("episodeId", recent.episodeId)
-                put("titleDetailUrl", recent.titleDetailUrl)
-                put("positionMillis", recent.positionMillis)
-                put("viewedAtMillis", recent.viewedAtMillis)
-            })
+            put("recent", recent.toJson())
         }
+        put("recentViewingHistory", JSONArray().apply {
+            snapshot.recentViewingHistory.take(MAX_RECENT_VIEWING_TITLES).forEach { recent ->
+                put(recent.toJson())
+            }
+        })
+        put("searchHistory", JSONArray().apply {
+            snapshot.searchHistory.take(MAX_SEARCH_HISTORY).forEach { query -> put(query) }
+        })
         put("selectedSources", JSONObject().apply {
             snapshot.selectedSources.forEach { (titleId, sourceId) -> put(titleId, sourceId) }
         })
@@ -57,11 +57,34 @@ class AndroidVideoPersistence(context: Context) : VideoLibraryPersistence {
         val downloads = root.optJSONArray("downloads")?.let { array ->
             (0 until array.length()).mapNotNull { index -> array.optJSONObject(index)?.toTaskOrNull() }
         }.orEmpty()
+        val recent = root.optJSONObject("recent")?.toRecentViewingOrNull()
+        val recentViewingHistory = (root.optJSONArray("recentViewingHistory")
+            ?: root.optJSONArray("recentHistory"))?.let { array ->
+            (0 until array.length()).take(MAX_RECENT_VIEWING_TITLES)
+                .mapNotNull { index -> array.optJSONObject(index)?.toRecentViewingOrNull() }
+        }.orEmpty()
+        val searchHistory = root.optJSONArray("searchHistory")?.let { array ->
+            (0 until array.length()).take(MAX_SEARCH_HISTORY)
+                .mapNotNull { index -> array.optString(index).trim().takeIf(String::isNotEmpty) }
+        }.orEmpty()
         return VideoLibrarySnapshot(
-            recentViewing = root.optJSONObject("recent")?.toRecentViewingOrNull(),
+            recentViewing = recent,
             selectedSources = selectedSources,
-            downloads = downloads
+            downloads = downloads,
+            recentViewingHistory = recentViewingHistory,
+            searchHistory = searchHistory
         )
+    }
+
+    private fun VideoRecentViewing.toJson(): JSONObject = JSONObject().apply {
+        put("titleId", titleId)
+        put("titleName", titleName)
+        put("sourceId", sourceId)
+        put("episodeId", episodeId)
+        put("titleDetailUrl", titleDetailUrl)
+        episodeLabel?.let { put("episodeLabel", it) }
+        put("positionMillis", positionMillis)
+        put("viewedAtMillis", viewedAtMillis)
     }
 
     private fun JSONObject.toRecentViewingOrNull(): VideoRecentViewing? {
@@ -76,6 +99,7 @@ class AndroidVideoPersistence(context: Context) : VideoLibraryPersistence {
             sourceId = sourceId,
             episodeId = episodeId,
             titleDetailUrl = optString("titleDetailUrl").trim(),
+            episodeLabel = optString("episodeLabel").trim().takeIf(String::isNotEmpty),
             positionMillis = optLong("positionMillis").coerceAtLeast(0L),
             viewedAtMillis = optLong("viewedAtMillis").coerceAtLeast(0L)
         )

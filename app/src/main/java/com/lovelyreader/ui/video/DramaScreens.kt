@@ -23,6 +23,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -47,12 +49,16 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +70,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Switch
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Forward5
 import androidx.compose.material.icons.outlined.BarChart
@@ -83,21 +90,26 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -118,6 +130,7 @@ import com.lovelyreader.video.DlnaRenderer
 import com.lovelyreader.video.VideoDownloadTask
 import com.lovelyreader.video.VideoDownloadStatus
 import com.lovelyreader.video.VideoEpisode
+import com.lovelyreader.video.VideoRecentViewing
 import com.lovelyreader.video.VideoSource
 import com.lovelyreader.video.VideoTitle
 import com.lovelyreader.video.VideoPlaybackMode
@@ -130,6 +143,7 @@ import com.lovelyreader.ui.InkWashBackground
 import com.lovelyreader.ui.HighFidelityRoseMark
 import com.lovelyreader.ui.theme.appColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.lovelyreader.ui.video.ranking.RankingScreen
 import com.lovelyreader.ui.video.ranking.RankingSearchIntent
 import com.lovelyreader.ui.video.ranking.RankingUiState
@@ -155,7 +169,8 @@ fun DramaScreen(
     val selectedEpisodeIds by viewModel.selectedEpisodeIds.collectAsState()
     val downloads by viewModel.downloadTasks.collectAsState()
     val playback by viewModel.playback.collectAsState()
-    val recentViewing by viewModel.recentViewing.collectAsState()
+    val recentViewingHistory by viewModel.recentViewingHistory.collectAsState()
+    val searchHistory by viewModel.searchHistory.collectAsState()
     val rankingState = if (rankingViewModel != null) {
         val collected by rankingViewModel.state.collectAsState()
         collected
@@ -203,14 +218,16 @@ fun DramaScreen(
             query = query,
             search = search,
             downloads = downloads,
-            recentViewing = recentViewing,
-            onResumeRecent = {
-                viewModel.resumeRecentViewing()
+            recentViewingHistory = recentViewingHistory,
+            searchHistory = searchHistory,
+            onClearSearchHistory = viewModel::clearSearchHistory,
+            onResumeRecent = { recent ->
+                viewModel.resumeViewing(recent)
                 page = DramaPage.Player
             },
             onSearch = { queryText ->
                 rankingSearchOrigin = false
-                viewModel.search(queryText)
+                viewModel.submitSearch(queryText)
             },
             onRetrySearch = viewModel::retrySearch,
             onOpenTitle = {
@@ -373,13 +390,16 @@ fun DramaHomeScreen(
 }
 
 @Composable
+@kotlin.OptIn(ExperimentalLayoutApi::class)
 internal fun DramaHomeStyledScreen(
     rootStatus: DramaRootUiState,
     query: String,
     search: DramaSearchUiState,
     downloads: List<VideoDownloadTask>,
-    recentViewing: com.lovelyreader.video.VideoRecentViewing?,
-    onResumeRecent: () -> Unit,
+    recentViewingHistory: List<VideoRecentViewing>,
+    searchHistory: List<String>,
+    onClearSearchHistory: () -> Unit,
+    onResumeRecent: (VideoRecentViewing) -> Unit,
     onSearch: (String) -> Unit,
     onRetrySearch: () -> Unit = {},
     onOpenTitle: (VideoTitle) -> Unit,
@@ -392,7 +412,17 @@ internal fun DramaHomeStyledScreen(
 ) {
     val colors = appColors()
     val metrics = com.lovelyreader.ui.highFidelityPhoneMetrics()
+    val focusManager = LocalFocusManager.current
     var editableQuery by remember(query) { mutableStateOf(query) }
+    var searchFocused by remember { mutableStateOf(false) }
+    val submitSearch: (String) -> Unit = { value ->
+        val term = value.trim()
+        if (term.isNotEmpty() && !search.isLoading) {
+            editableQuery = term
+            focusManager.clearFocus()
+            onSearch(term)
+        }
+    }
     InkWashBackground(modifier.fillMaxSize()) {
     LazyColumn(
         state = listState,
@@ -436,8 +466,12 @@ internal fun DramaHomeStyledScreen(
                     BasicTextField(
                         value = editableQuery,
                         onValueChange = { editableQuery = it },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f)
+                            .onFocusChanged { searchFocused = it.isFocused }
+                            .semantics { contentDescription = "搜索剧名" },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { submitSearch(editableQuery) }),
                         textStyle = androidx.compose.ui.text.TextStyle(color = colors.cocoa, fontSize = 14.sp),
                         decorationBox = { innerTextField ->
                             if (editableQuery.isBlank()) Text("搜一搜想看的剧", color = colors.softGray, fontSize = 14.sp)
@@ -445,13 +479,37 @@ internal fun DramaHomeStyledScreen(
                         }
                     )
                     Button(
-                        onClick = { onSearch(editableQuery) },
-                        enabled = !search.isLoading,
+                        onClick = { submitSearch(editableQuery) },
+                        enabled = !search.isLoading && editableQuery.isNotBlank(),
                         modifier = Modifier.height(32.dp),
                         shape = MaterialTheme.shapes.large,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.roseBeige, contentColor = Color.White),
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp)
                     ) { Text("开始找剧", fontWeight = FontWeight.SemiBold, maxLines = 1) }
+                }
+            }
+        }
+        if (searchFocused && searchHistory.isNotEmpty()) {
+            item(key = "drama-recent-searches") {
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text("搜索历史", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = colors.cocoa)
+                        TextButton(onClick = onClearSearchHistory) { Text("清空", color = colors.cocoa) }
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        searchHistory.forEach { term ->
+                            AssistChip(
+                                onClick = { submitSearch(term) },
+                                enabled = !search.isLoading,
+                                modifier = Modifier.widthIn(max = 158.dp),
+                                label = { Text(term, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                colors = AssistChipDefaults.assistChipColors(containerColor = colors.paper, labelColor = colors.cocoa)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -479,32 +537,62 @@ internal fun DramaHomeStyledScreen(
                 }
             }
         }
-        recentViewing?.let { recent ->
+        recentViewingHistory.firstOrNull()?.let { recent ->
             item {
                 Text("继续观看", fontSize = 18.sp, color = colors.cocoa, modifier = Modifier.padding(top = 3.dp))
             }
             item {
                 androidx.compose.material3.Surface(
-                    modifier = Modifier.fillMaxWidth().height(45.dp).clickable(onClick = onResumeRecent),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    onClick = { onResumeRecent(recent) },
                     shape = MaterialTheme.shapes.medium,
                     color = colors.paper.copy(alpha = .92f),
                     border = BorderStroke(1.dp, colors.lineColor)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text(recent.titleName, fontSize = 18.sp, color = colors.cocoa, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("回到 ${recentEpisodeDisplayLabel(recent.episodeId)}", fontSize = 14.sp, color = colors.softGray)
+                            Text("回到 ${recentViewingEpisodeLabel(recent)}", fontSize = 14.sp, color = colors.softGray)
                         }
                         Box(
-                            modifier = Modifier.size(28.dp).pointerInput(Unit) { detectTapGestures(onTap = { onResumeRecent() }) },
+                            modifier = Modifier.padding(start = 8.dp).size(28.dp),
                             contentAlignment = androidx.compose.ui.Alignment.Center
                         ) {
                             androidx.compose.material3.Surface(modifier = Modifier.fillMaxSize(), shape = androidx.compose.foundation.shape.CircleShape, color = colors.roseBeige) {
                                 Box(contentAlignment = androidx.compose.ui.Alignment.Center) { Text("▶", color = Color.White, fontSize = 14.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val earlier = recentViewingHistory.drop(1).take(4)
+        if (earlier.isNotEmpty()) {
+            item(key = "drama-recent-viewings") {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("最近看过", style = MaterialTheme.typography.labelMedium, color = colors.cocoa)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        maxItemsInEachRow = 2,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        earlier.forEach { recent ->
+                            androidx.compose.material3.Surface(
+                                onClick = { onResumeRecent(recent) },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                shape = MaterialTheme.shapes.medium,
+                                color = colors.paper.copy(alpha = .9f),
+                                border = BorderStroke(1.dp, colors.lineColor)
+                            ) {
+                                Column(Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                    Text(recent.titleName, style = MaterialTheme.typography.bodySmall, color = colors.cocoa, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(recentViewingEpisodeLabel(recent), style = MaterialTheme.typography.labelSmall, color = colors.softGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
                     }
@@ -1066,7 +1154,10 @@ fun DramaPlayerScreen(
 ) {
     val context = LocalContext.current
     val playbackUrl = playback.media?.playbackUrl
-    var discoveredMedia by remember(playbackUrl) { mutableStateOf<com.lovelyreader.video.VideoMediaLink?>(null) }
+    var castRetry by remember { mutableStateOf(0) }
+    var discoveredMedia by remember(playback.episode?.id, playbackUrl) {
+        mutableStateOf<com.lovelyreader.video.VideoMediaLink?>(null)
+    }
     val effectiveMedia = playbackMedia(playback.media, discoveredMedia)
     val effectivePlaybackUrl = effectiveMedia?.playbackUrl
     val usesSitePlayer = effectiveMedia?.playbackMode == VideoPlaybackMode.SITE_PLAYER
@@ -1102,18 +1193,59 @@ fun DramaPlayerScreen(
     val dlnaController = remember(context.applicationContext) {
         DlnaController(context.applicationContext)
     }
-    var castMessage by remember(playbackUrl) { mutableStateOf("") }
+    val playerScope = rememberCoroutineScope()
+    var dlnaRenderer by remember { mutableStateOf<DlnaRenderer?>(null) }
+    var stoppingDlna by remember { mutableStateOf(false) }
+    var dlnaStopFailed by remember { mutableStateOf(false) }
+    val googleConnected by castController.connectionActive.collectAsState()
+    val castingToTv = dlnaRenderer != null || googleConnected
+    var selectionRevision by remember { mutableStateOf(0) }
+    val revision = selectionRevision
+    var castMessage by remember(revision, playbackUrl, castRetry) { mutableStateOf("") }
+    var castFailed by remember(revision, playbackUrl, castRetry) { mutableStateOf(false) }
+    var castProbingTimedOut by remember(playbackUrl, castRetry, playback.episode?.id) { mutableStateOf(false) }
+    val tvPreferences = remember(context) { context.getSharedPreferences("drama_tv_playback", Context.MODE_PRIVATE) }
+    var autoPlayOnTv by remember { mutableStateOf(tvPreferences.getBoolean("autoplay", false)) }
+    val adjacent = adjacentEpisodes(playback.episode, episodes)
+    val selectEpisode: (VideoEpisode) -> Unit = { episode ->
+        if (!stoppingDlna && episode.id != playback.episode?.id) {
+            dlnaStopFailed = false
+            selectionRevision++
+            castController.clearMedia()
+            onPlayEpisode(episode)
+        }
+    }
+    val selectSource: (VideoSource) -> Unit = { source ->
+        dlnaStopFailed = false
+        selectionRevision++
+        castController.clearMedia()
+        onSelectSource(source)
+    }
+    val onTvFinished by rememberUpdatedState<(Int) -> Unit> { completedRevision ->
+        if (!stoppingDlna && completedRevision == selectionRevision) {
+            val next = adjacent.next
+            if (autoPlayOnTv && next != null) selectEpisode(next)
+            else castMessage = "本集已播完"
+        }
+    }
     var dlnaRenderers by remember(playbackUrl) { mutableStateOf<List<DlnaRenderer>>(emptyList()) }
     var dlnaMessage by remember(playbackUrl) { mutableStateOf("") }
     var showDlnaPicker by remember(playbackUrl) { mutableStateOf(false) }
     var showNativeFullscreen by remember(effectivePlaybackUrl) { mutableStateOf(false) }
-    val player = remember(effectivePlaybackUrl, usesSitePlayer) {
+    val player = remember(effectivePlaybackUrl, usesSitePlayer, playback.episode?.id) {
         effectivePlaybackUrl?.takeUnless { usesSitePlayer }?.let { url ->
             ExoPlayer.Builder(context).build().apply {
                 setMediaItem(MediaItem.fromUri(url))
-                prepare()
-                playWhenReady = true
             }
+        }
+    }
+    val latestPlayer by rememberUpdatedState(player)
+    LaunchedEffect(player, castingToTv) {
+        if (player != null && castingToTv) {
+            player.pause()
+        } else if (player != null) {
+            if (player.playbackState == Player.STATE_IDLE && player.playerError == null) player.prepare()
+            player.play()
         }
     }
 
@@ -1157,24 +1289,58 @@ fun DramaPlayerScreen(
         onDispose { dlnaController.close() }
     }
 
-    DisposableEffect(castableMedia, player, castController, isPosterPreview) {
-        if (!isPosterPreview && shouldConfigureCast(castableMedia)) {
+    DisposableEffect(castableMedia, playback.episode?.id, castController, isPosterPreview, dlnaRenderer, castRetry, revision) {
+        if (!isPosterPreview && dlnaRenderer == null && shouldConfigureCast(castableMedia)) {
             castController.setMedia(
                 media = castableMedia,
                 title = dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label),
-                currentPositionMs = { player?.currentPosition ?: 0L },
-                onRemotePlaybackStarted = { player?.pause() },
-                onLocalFallback = { player?.play() },
-                onMessage = { castMessage = it }
+                currentPositionMs = { latestPlayer?.currentPosition ?: 0L },
+                onRemotePlaybackStarted = { if (revision == selectionRevision) latestPlayer?.pause() },
+                onMessage = { if (revision == selectionRevision) castMessage = it },
+                onRemotePlaybackFinished = { onTvFinished(revision) },
+                onRemotePlaybackFailed = { if (revision == selectionRevision) castFailed = true }
             )
         } else {
-            // A debug poster preview keeps the cast affordance visible for
-            // visual QA, but must not preflight its intentionally invalid
-            // fixture URL and surface a false media-unavailable warning.
             castController.clearMedia()
-            castMessage = ""
         }
         onDispose { castController.clearMedia() }
+    }
+
+    LaunchedEffect(dlnaRenderer, castTarget, castRetry, playback.episode?.id, revision, stoppingDlna, dlnaStopFailed) {
+        val renderer = dlnaRenderer ?: return@LaunchedEffect
+        val target = castTarget ?: return@LaunchedEffect
+        if (stoppingDlna || dlnaStopFailed) return@LaunchedEffect
+        castFailed = false
+        castMessage = "正在发送到 ${renderer.friendlyName}…"
+        val accepted = dlnaController.playOn(renderer, target) {
+            if (revision == selectionRevision) castMessage = it
+        }
+        if (revision != selectionRevision) return@LaunchedEffect
+        if (!accepted) {
+            castFailed = true
+            castMessage = "电视未能播放这集，可以重试或换源。"
+            return@LaunchedEffect
+        }
+        castMessage = "电视正在准备播放…"
+        var playingObserved = false
+        val finished = dlnaController.watchPlayback(renderer, target) {
+            playingObserved = true
+            if (revision == selectionRevision) castMessage = "已投屏，正在电视上播放"
+        }
+        if (revision != selectionRevision) return@LaunchedEffect
+        if (finished) onTvFinished(revision)
+        else {
+            castFailed = !playingObserved
+            castMessage = "未能确认电视播放状态，仍可手动换集。"
+        }
+    }
+
+    val probingForTv = castingToTv && usesSitePlayer && castTarget == null && !castProbingTimedOut
+    LaunchedEffect(probingForTv, playbackUrl, castRetry) {
+        if (probingForTv) {
+            delay(15_000)
+            castProbingTimedOut = true
+        }
     }
 
     Column(
@@ -1227,6 +1393,54 @@ fun DramaPlayerScreen(
                     modifier = Modifier.fillMaxSize()
                 )
             } else when {
+                castingToTv -> {
+                    if (probingForTv && playbackUrl != null) {
+                        key(castRetry) {
+                            SitePlayerWebView(
+                                episodeUrl = playbackUrl,
+                                onMediaDiscovered = { candidate -> discoveredMedia = candidate },
+                                probeForTv = true,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                    val unavailable = !playback.isLoading && castTarget == null && !probingForTv
+                    if (castFailed || unavailable) {
+                        PlayerProblemPanel(
+                            title = "这集暂未投放到电视",
+                            message = if (unavailable) {
+                                "未找到电视可播放的地址，可重试或更换片源。"
+                            } else castMessage.ifBlank { "电视暂时无法播放这集，可重试或更换片源。" },
+                            onRetry = if (playback.episode != null && !stoppingDlna) ({
+                                dlnaStopFailed = false
+                                castFailed = false
+                                if (castTarget == null) onRetryPlayback()
+                                castRetry++
+                            }) else null,
+                            onSwitchSource = null,
+                            retryLabel = "重试投屏"
+                        )
+                    } else {
+                        Column(
+                            horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }
+                        ) {
+                            Icon(Icons.Outlined.Cast, contentDescription = null, tint = Color(0xFFEAA18F))
+                            Text(dlnaRenderer?.friendlyName ?: "电视投屏", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                when {
+                                    stoppingDlna -> "正在结束投屏…"
+                                    playback.isLoading -> playback.message.ifBlank { "正在准备剧集…" }
+                                    probingForTv -> "正在查找电视可播放的地址…"
+                                    else -> castMessage.ifBlank { "正在准备电视播放…" }
+                                },
+                                color = Color.LightGray,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+                        }
+                    }
+                }
                 playback.isLoading -> PlayerLoadingIndicator(playback.message)
                 usesSitePlayer && playbackUrl != null -> SitePlayerWebView(
                     episodeUrl = playbackUrl,
@@ -1273,8 +1487,8 @@ fun DramaPlayerScreen(
                         val selected = item.id == selectedSource?.id
                         FilterChip(
                             selected = selected,
-                            onClick = { if (!selected) onSelectSource(item) },
-                            enabled = playback.episode != null,
+                            onClick = { if (!selected) selectSource(item) },
+                            enabled = playback.episode != null && !stoppingDlna,
                             modifier = Modifier.widthIn(max = 180.dp),
                             leadingIcon = if (selected) ({ Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }) else null,
                             label = { Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -1292,7 +1506,7 @@ fun DramaPlayerScreen(
                 Text("暂无可选播放源", style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                if (castTarget != null) {
+                if (castTarget != null && !castingToTv) {
                     Button(onClick = {
                         showDlnaPicker = true
                         dlnaRenderers = emptyList()
@@ -1320,7 +1534,7 @@ fun DramaPlayerScreen(
                         Text("投屏到电视", color = Color.White.copy(alpha = .78f))
                     }
                 }
-                if (castTarget != null && castController.isAvailable) {
+                if (dlnaRenderer == null && (castTarget != null || googleConnected) && castController.isAvailable) {
                     AndroidView(
                         factory = { viewContext ->
                             MediaRouteButton(viewContext).apply {
@@ -1331,7 +1545,7 @@ fun DramaPlayerScreen(
                         modifier = Modifier.size(40.dp)
                     )
                 }
-                if (usesSitePlayer && castTarget == null) {
+                if (!castingToTv && usesSitePlayer && castTarget == null) {
                     Text(dramaStatusCopy(DramaStatus.CastTargetUnavailable), modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = Color.LightGray)
                 }
                 if (isPosterPreview && castTarget == null) {
@@ -1351,14 +1565,72 @@ fun DramaPlayerScreen(
                     }
                 }
             }
-            if (castMessage.isNotBlank()) Text(castMessage, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+            if (castingToTv) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Text("电视自动连播", color = Color.White, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = autoPlayOnTv,
+                        onCheckedChange = {
+                            autoPlayOnTv = it
+                            tvPreferences.edit().putBoolean("autoplay", it).apply()
+                        },
+                        modifier = Modifier.semantics { contentDescription = "电视自动连播" }
+                    )
+                }
+                dlnaRenderer?.let { renderer ->
+                    TextButton(
+                        enabled = !stoppingDlna,
+                        onClick = {
+                            stoppingDlna = true
+                            playerScope.launch {
+                                val stopped = dlnaController.stop(renderer)
+                                dlnaStopFailed = !stopped
+                                if (stopped) {
+                                    dlnaRenderer = null
+                                } else {
+                                    castMessage = "未能确认电视已停止，请重试或用电视遥控器停止。"
+                                }
+                                stoppingDlna = false
+                            }
+                        }
+                    ) { Text("结束投屏", color = Color(0xFFEAA18F)) }
+                }
+                if (dlnaStopFailed) {
+                    TextButton(onClick = {
+                        dlnaRenderer = null
+                        dlnaStopFailed = false
+                        castMessage = "已切回手机；电视未确认停止。"
+                    }) { Text("切回手机", color = Color(0xFFEAA18F)) }
+                } else if (dlnaRenderer == null && googleConnected) {
+                    TextButton(onClick = castController::endSession) { Text("结束投屏", color = Color(0xFFEAA18F)) }
+                }
+            } else if (castMessage.isNotBlank()) {
+                Text(castMessage, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+            }
             if (episodes.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { adjacent.previous?.let(selectEpisode) },
+                        enabled = adjacent.previous != null && !stoppingDlna && !playback.isLoading,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)
+                    ) { Text("上一集") }
+                    OutlinedButton(
+                        onClick = { adjacent.next?.let(selectEpisode) },
+                        enabled = adjacent.next != null && !stoppingDlna && !playback.isLoading,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)
+                    ) { Text("下一集") }
+                }
                 Text("快速换集", style = MaterialTheme.typography.titleMedium, color = Color.White)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(episodes, key = { it.id }) { episode ->
                         val current = playback.episode?.id == episode.id
                         Card(
-                            modifier = Modifier.size(width = 62.dp, height = 52.dp).clickable { if (!current) onPlayEpisode(episode) },
+                            modifier = Modifier.size(width = 62.dp, height = 52.dp)
+                                .clickable(enabled = !current && !stoppingDlna) { selectEpisode(episode) },
                             shape = MaterialTheme.shapes.small,
                             colors = CardDefaults.cardColors(containerColor = if (current) Color(0xFF9F4533) else Color(0xFF292929)),
                             border = BorderStroke(1.dp, if (current) Color(0xFFE85D43) else Color(0xFF3A3A3A))
@@ -1383,8 +1655,10 @@ fun DramaPlayerScreen(
                         OutlinedButton(
                             onClick = {
                                 showDlnaPicker = false
-                                castMessage = "正在连接 ${renderer.friendlyName}…"
-                                dlnaController.play(renderer, castTarget!!) { castMessage = it }
+                                if (castTarget != null && !castController.isConnected) {
+                                    dlnaStopFailed = false
+                                    dlnaRenderer = renderer
+                                }
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) { Text(renderer.friendlyName) }
@@ -1465,7 +1739,8 @@ private fun PlayerProblemPanel(
     title: String,
     message: String,
     onRetry: (() -> Unit)?,
-    onSwitchSource: (() -> Unit)?
+    onSwitchSource: (() -> Unit)?,
+    retryLabel: String = "重新播放"
 ) {
     Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
@@ -1486,7 +1761,7 @@ private fun PlayerProblemPanel(
                             onClick = onRetry,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB34F3A), contentColor = Color.White)
-                        ) { Text("重新播放", maxLines = 1) }
+                        ) { Text(retryLabel, maxLines = 1) }
                     }
                     if (onSwitchSource != null) {
                         OutlinedButton(onClick = onSwitchSource, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, Color(0xFFFFB5A4))) {
@@ -1679,6 +1954,7 @@ private fun SitePlayerWebView(
     onMediaDiscovered: (com.lovelyreader.video.VideoMediaLink) -> Unit,
     hasAlternativeSource: Boolean = false,
     onSwitchSource: () -> Boolean = { false },
+    probeForTv: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var retryKey by remember(episodeUrl) { mutableStateOf(0) }
@@ -1708,7 +1984,7 @@ private fun SitePlayerWebView(
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 settings.cacheMode = WebSettings.LOAD_DEFAULT
-                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mediaPlaybackRequiresUserGesture = probeForTv
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
@@ -1728,8 +2004,14 @@ private fun SitePlayerWebView(
                     ),
                     "LovelyPlayerBridge"
                 )
-                webChromeClient = SitePlayerWebChromeClient(viewContext, episodeUrl) { playerUrl ->
-                    confirmedPlayerUrl = playerUrl
+                if (probeForTv) {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    isFocusable = false
+                    setOnTouchListener { _, _ -> true }
+                } else {
+                    webChromeClient = SitePlayerWebChromeClient(viewContext, episodeUrl) { playerUrl ->
+                        confirmedPlayerUrl = playerUrl
+                    }
                 }
                 webViewClient = SitePlayerWebViewClient(
                     episodeUrl = episodeUrl,
@@ -1748,7 +2030,7 @@ private fun SitePlayerWebView(
             }
         },
         update = { webView ->
-            webView.alpha = when (sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed)) {
+            webView.alpha = if (probeForTv) 0f else when (sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed)) {
                 SitePlayerContentVisibility.Visible -> 1f
                 SitePlayerContentVisibility.Hidden, SitePlayerContentVisibility.Failed -> 0f
             }
@@ -1766,7 +2048,7 @@ private fun SitePlayerWebView(
         modifier = Modifier.fillMaxSize()
     )
     val visibility = sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed)
-    when (sitePlayerFeedback(playerReady, visibility == SitePlayerContentVisibility.Failed, loadTimedOut)) {
+    if (!probeForTv) when (sitePlayerFeedback(playerReady, visibility == SitePlayerContentVisibility.Failed, loadTimedOut)) {
         SitePlayerFeedback.Failed -> Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
             PlayerProblemPanel(
                 title = "播放器连接失败",

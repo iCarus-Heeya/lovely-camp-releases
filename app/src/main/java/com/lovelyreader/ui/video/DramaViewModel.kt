@@ -47,6 +47,10 @@ interface DramaLibrary {
     fun selectSource(titleId: String, sourceId: String)
     fun recordViewing(title: VideoTitle, source: VideoSource, episode: VideoEpisode)
     fun recentViewing(): VideoRecentViewing?
+    fun recentViewingHistory(): List<VideoRecentViewing> = recentViewing()?.let(::listOf).orEmpty()
+    fun recordSearchQuery(query: String) = Unit
+    fun searchHistory(): List<String> = emptyList()
+    fun clearSearchHistory() = Unit
     fun recordSourceResult(titleId: String, sourceId: String, success: Boolean)
     fun orderSources(titleId: String, sources: List<VideoSource>): List<VideoSource>
     fun enqueueDownload(titleId: String, sourceId: String, episodeId: String, directUrl: String): VideoDownloadTask
@@ -93,6 +97,18 @@ class VideoLibraryDramaStore(
     }
 
     override fun recentViewing(): VideoRecentViewing? = repository.recentViewing()
+
+    override fun recentViewingHistory(): List<VideoRecentViewing> = repository.recentViewingHistory()
+
+    override fun recordSearchQuery(query: String) {
+        repository.recordSearchQuery(query)
+    }
+
+    override fun searchHistory(): List<String> = repository.searchHistory()
+
+    override fun clearSearchHistory() {
+        repository.clearSearchHistory()
+    }
 
     override fun recordSourceResult(titleId: String, sourceId: String, success: Boolean) {
         repository.recordSourceResult(titleId, sourceId, success)
@@ -187,6 +203,12 @@ class DramaViewModel(
     private val _recentViewing = MutableStateFlow(library.recentViewing())
     val recentViewing: StateFlow<VideoRecentViewing?> = _recentViewing.asStateFlow()
 
+    private val _recentViewingHistory = MutableStateFlow(library.recentViewingHistory())
+    val recentViewingHistory: StateFlow<List<VideoRecentViewing>> = _recentViewingHistory.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow(library.searchHistory())
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
     private var rootRequest = 0
     private var searchRequest = 0
     private var detailRequest = 0
@@ -194,7 +216,7 @@ class DramaViewModel(
     private var playbackRequest = 0
     private var searchJob: Job? = null
     private val searchGate = Mutex()
-    private var pendingResumeRequest = false
+    private var pendingResumeViewing: VideoRecentViewing? = null
     private var pendingSearchQuery: String? = null
     private var pendingTitle: VideoTitle? = null
     private var pendingSourceId: String? = null
@@ -223,13 +245,13 @@ class DramaViewModel(
             }
             if (request == rootRequest) {
                 _rootStatus.value = resolution.toUiState()
-                if (pendingResumeRequest) {
-                    pendingResumeRequest = false
-                    resumeRecentViewing()
+                pendingResumeViewing?.let { recent ->
+                    pendingResumeViewing = null
+                    resumeViewing(recent)
                 }
                 pendingSearchQuery?.let { query ->
                     pendingSearchQuery = null
-                    search(query)
+                    search(query, recordHistory = false)
                 }
                 pendingTitle?.let { title ->
                     pendingTitle = null
@@ -246,18 +268,37 @@ class DramaViewModel(
         }
     }
 
+    /** Records a deliberate search before starting its network request. */
+    fun submitSearch(query: String) {
+        search(query, recordHistory = true)
+    }
+
+    /**
+     * Search remains the compatibility entry point used by the host and ranking
+     * bridge. Calls made by those surfaces are deliberate submissions. Retries
+     * and root-refresh continuations use the private flag to avoid duplicates.
+     */
     fun search(query: String) {
+        search(query, recordHistory = true)
+    }
+
+    private fun search(query: String, recordHistory: Boolean) {
         _searchQuery.value = query
         searchJob?.cancel()
         val request = ++searchRequest
         val root = rootStatus.value.root
         val adapter = siteAdapter
-        if (query.isBlank()) {
+        val trimmedQuery = query.trim()
+        if (recordHistory && trimmedQuery.isNotBlank()) {
+            library.recordSearchQuery(trimmedQuery)
+            _searchHistory.value = library.searchHistory()
+        }
+        if (trimmedQuery.isBlank()) {
             _searchResults.value = DramaSearchUiState(message = "输入剧名后开始找剧")
             return
         }
         if (root == null && rootStatus.value.isRefreshing) {
-            pendingSearchQuery = query.trim()
+            pendingSearchQuery = trimmedQuery
             _searchResults.value = DramaSearchUiState(isLoading = true, message = "正在连接片源后搜索…")
             return
         }
@@ -273,7 +314,7 @@ class DramaViewModel(
         searchJob = scope.launch {
             val result = runCatchingCancellable {
                 withTimeout(searchTimeoutMillis.coerceAtLeast(1L)) {
-                    searchGate.withLock { adapter.search(root, query.trim()) }
+                    searchGate.withLock { adapter.search(root, trimmedQuery) }
                 }
             }
             if (request == searchRequest) {
@@ -318,7 +359,7 @@ class DramaViewModel(
             _searchResults.value = DramaSearchUiState(isLoading = true, message = "正在连接片源后搜索…")
             if (!rootStatus.value.isRefreshing) refreshRoot()
         } else {
-            search(query)
+            search(query, recordHistory = false)
         }
     }
 
@@ -326,6 +367,7 @@ class DramaViewModel(
         lastOpenedTitle = title
         val root = rootStatus.value.root
         val adapter = siteAdapter
+        closePlayback()
         val request = ++detailRequest
         pendingTitle = null
         pendingSourceId = null
@@ -335,7 +377,6 @@ class DramaViewModel(
         pendingPlaybackEpisode = null
         pendingSourcePreservesPlayback = false
         unavailablePlaybackSources.clear()
-        closePlayback()
         if (root == null && rootStatus.value.isRefreshing) {
             pendingTitle = title
             _selectedTitle.value = DramaDetailUiState(isLoading = true, message = "正在连接片源后加载详情…")
@@ -639,7 +680,7 @@ class DramaViewModel(
                 unavailablePlaybackSources.remove(source.id)
                 library.recordSourceResult(selectedTitle.value.detail?.title?.id ?: return@launch, source.id, success = true)
                 library.recordViewing(selectedTitle.value.detail?.title ?: return@launch, source, episode)
-                _recentViewing.value = library.recentViewing()
+                refreshRecentViewingState()
                 DramaPlaybackUiState(titleName = titleName, episode = episode, media = media, posterUrl = posterUrl)
             }
         }
@@ -647,18 +688,47 @@ class DramaViewModel(
 
     fun closePlayback() {
         playbackRequest++
+        detailRequest++
+        pendingResumeViewing = null
         pendingPlaybackEpisode = null
         pendingSourcePreservesPlayback = false
         _playback.value = DramaPlaybackUiState()
     }
 
+    private fun refreshRecentViewingState() {
+        val latest = library.recentViewing()
+        _recentViewing.value = latest
+        val history = library.recentViewingHistory()
+        _recentViewingHistory.value = if (history.isNotEmpty()) history else latest?.let(::listOf).orEmpty()
+    }
+
+    fun clearSearchHistory() {
+        library.clearSearchHistory()
+        _searchHistory.value = library.searchHistory()
+    }
+
     /** Re-enters the normal title/source/episode pipeline without exposing a stored raw media URL. */
     fun resumeRecentViewing() {
-        val recent = recentViewing.value ?: return
+        recentViewing.value?.let(::resumeViewing)
+    }
+
+    /** Resumes exactly the history entry selected by the caller. */
+    fun resumeViewing(recent: VideoRecentViewing) {
+        // A resume is a navigation intent of its own. Clear the previous title
+        // pipeline immediately so a failed lookup cannot leave stale episodes
+        // from another history item visible underneath the error.
+        closePlayback()
+        lastOpenedTitle = null
+        pendingTitle = null
+        pendingSourceId = null
+        _selectedTitle.value = DramaDetailUiState()
+        _selectedSource.value = null
+        _sourceEpisodes.value = emptyList()
+        _selectedEpisodeIds.value = emptySet()
         val root = rootStatus.value.root
         val adapter = siteAdapter
         if (root == null && rootStatus.value.isRefreshing) {
-            pendingResumeRequest = true
+            pendingResumeViewing = recent
             _playback.value = DramaPlaybackUiState(isLoading = true, message = "正在连接片源后继续观看…")
             return
         }
@@ -666,6 +736,7 @@ class DramaViewModel(
             _playback.value = DramaPlaybackUiState(message = "暂时无法继续观看，请从搜索结果重新打开这部剧。")
             return
         }
+        pendingResumeViewing = null
         val request = ++detailRequest
         _playback.value = DramaPlaybackUiState(isLoading = true, message = "正在恢复上次观看…")
         scope.launch {
@@ -705,7 +776,7 @@ class DramaViewModel(
             val episodes = episodesResult.getOrDefault(emptyList())
                 .filter { it.sourceId == source.id }.sortedBy { it.position }
             _sourceEpisodes.value = episodes
-            val episode = episodes.firstOrNull { candidate -> matchesSavedEpisode(candidate, recent.episodeId) }
+            val episode = findSavedEpisode(episodes, recent)
             if (episode == null) {
                 _playback.value = DramaPlaybackUiState(message = "上次观看的剧集已不可用，请重新选择。")
                 return@launch
@@ -725,12 +796,24 @@ class DramaViewModel(
     }
 
     private fun matchesSavedSource(candidateId: String, savedId: String): Boolean =
-        candidateId == savedId || candidateId.substringAfter("#source-", "") == savedId.substringAfter("#source-", "")
+        candidateId == savedId || candidateId.substringAfter("#source-", "")
+            .takeIf(String::isNotBlank)
+            ?.let { candidateSuffix ->
+                savedId.substringAfter("#source-", "")
+                    .takeIf(String::isNotBlank)
+                    ?.let { savedSuffix -> candidateSuffix == savedSuffix }
+            } == true
 
-    private fun matchesSavedEpisode(candidate: VideoEpisode, savedId: String): Boolean {
-        if (candidate.id == savedId) return true
-        val savedUrl = savedId.substringAfter("#episode-", "")
-        return resumePathKey(candidate.url) == resumePathKey(savedUrl)
+    private fun findSavedEpisode(episodes: List<VideoEpisode>, recent: VideoRecentViewing): VideoEpisode? {
+        episodes.firstOrNull { it.id == recent.episodeId }?.let { return it }
+        val savedUrl = recent.episodeId.substringAfter("#episode-", "")
+        val savedPath = savedUrl.takeIf(String::isNotBlank)?.let(::resumePathKey)
+        if (savedPath != null) {
+            episodes.firstOrNull { candidate -> resumePathKey(candidate.url) == savedPath }?.let { return it }
+        }
+        val savedLabel = recent.episodeLabel?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        return episodes.filter { candidate -> candidate.label.trim().equals(savedLabel, ignoreCase = true) }
+            .singleOrNull()
     }
 
     private fun resumePathKey(url: String): String? = runCatching { URI(url) }.getOrNull()

@@ -1,0 +1,13 @@
+package com.lovelyreader.ui.video
+
+import com.lovelyreader.video.VideoEpisode
+
+internal data class AdjacentEpisodes(val previous: VideoEpisode?, val next: VideoEpisode?)
+
+internal fun adjacentEpisodes(current: VideoEpisode?, episodes: List<VideoEpisode>): AdjacentEpisodes {
+    if (current == null) return AdjacentEpisodes(null, null)
+    val ordered = episodes.filter { it.sourceId == current.sourceId }.sortedBy(VideoEpisode::position)
+    val index = ordered.indexOfFirst { it.id == current.id }
+    if (index < 0) return AdjacentEpisodes(null, null)
+    return AdjacentEpisodes(ordered.getOrNull(index - 1), ordered.getOrNull(index + 1))
+}

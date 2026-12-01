@@ -37,9 +37,75 @@ class VideoLibraryRepositoryTest {
 
         assertEquals(source.id, restored.selectedSourceId(title.id))
         assertEquals(
-            VideoRecentViewing(title.id, title.name, source.id, episode.id, 42_000L, 99L, title.detailUrl),
+            VideoRecentViewing(title.id, title.name, source.id, episode.id, 42_000L, 99L, title.detailUrl, episode.label),
             restored.recentViewing()
         )
+    }
+
+    @Test
+    fun `search history is trimmed deduplicated and survives repository recreation`() = runTest {
+        val persistence = InMemoryVideoLibraryPersistence()
+        val repository = VideoLibraryRepository(persistence, this)
+
+        repository.recordSearchQuery("  first  ")
+        repository.recordSearchQuery("second")
+        repository.recordSearchQuery("FIRST")
+        assertEquals(listOf("FIRST", "second"), repository.searchHistory())
+        (1..MAX_SEARCH_HISTORY).forEach { index -> repository.recordSearchQuery("query-$index") }
+        advanceUntilIdle()
+
+        val restored = VideoLibraryRepository(persistence, this)
+        assertEquals(MAX_SEARCH_HISTORY, restored.searchHistory().size)
+        assertEquals("query-12", restored.searchHistory().first())
+        assertEquals(0, restored.searchHistory().count { it.equals("first", ignoreCase = true) })
+
+        restored.clearSearchHistory()
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), VideoLibraryRepository(persistence, this).searchHistory())
+    }
+
+    @Test
+    fun `recent viewing history keeps newest item per rotated title path and a bounded tail`() = runTest {
+        val persistence = InMemoryVideoLibraryPersistence()
+        val repository = VideoLibraryRepository(persistence, this)
+
+        fun record(id: String, name: String, host: String, viewedAt: Long) {
+            val title = VideoTitle(id, name, "https://$host/drama")
+            val source = VideoSource("$id-source", title.id, "Source")
+            val episode = VideoEpisode("$id-episode-$viewedAt", source.id, "第${viewedAt}集", "https://$host/play/$viewedAt", 0)
+            repository.recordViewing(title, source, episode, positionMillis = 0L, viewedAtMillis = viewedAt)
+        }
+
+        record("old-title", "Same Drama", "old.example", 100L)
+        record("new-title", "Same Drama", "new.example", 200L)
+        record("other-title", "Other Drama", "new.example", 300L)
+        (1..4).forEach { index ->
+            record("tail-$index", "Tail $index", "new.example", 300L + index)
+        }
+        advanceUntilIdle()
+
+        val restored = VideoLibraryRepository(persistence, this)
+        assertEquals(MAX_RECENT_VIEWING_TITLES, restored.recentViewingHistory().size)
+        assertEquals(1, restored.recentViewingHistory().count { it.titleName == "Same Drama" })
+        assertEquals("第200集", restored.recentViewingHistory().first { it.titleName == "Same Drama" }.episodeLabel)
+        assertEquals("tail-4", restored.recentViewing()?.titleId)
+    }
+
+    @Test
+    fun `legacy single recent viewing snapshot is still exposed as history`() = runTest {
+        val title = VideoTitle("legacy", "Legacy", "https://old.example/legacy")
+        val source = VideoSource("legacy-source", title.id, "Source")
+        val episode = VideoEpisode("legacy-episode", source.id, "Episode 1", "https://old.example/episode", 0)
+        val persistence = InMemoryVideoLibraryPersistence().apply {
+            snapshot = VideoLibrarySnapshot(
+                recentViewing = VideoRecentViewing(title.id, title.name, source.id, episode.id, 0L, 10L, title.detailUrl)
+            )
+        }
+
+        val restored = VideoLibraryRepository(persistence, this)
+
+        assertEquals(listOf(restored.recentViewing()), restored.recentViewingHistory())
+        assertEquals(null, restored.recentViewing()?.episodeLabel)
     }
 
     @Test
@@ -107,7 +173,7 @@ class VideoLibraryRepositoryTest {
     }
 
     private class InMemoryVideoLibraryPersistence : VideoLibraryPersistence {
-        private var snapshot: VideoLibrarySnapshot? = null
+        var snapshot: VideoLibrarySnapshot? = null
 
         override fun load(): VideoLibrarySnapshot? = snapshot
 
