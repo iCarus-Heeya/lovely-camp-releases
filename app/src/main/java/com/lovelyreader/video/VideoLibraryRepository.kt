@@ -20,6 +20,8 @@ class VideoLibraryRepository(
     private var recentViewing: VideoRecentViewing? = null
     private val recentViewingItems = mutableListOf<VideoRecentViewing>()
     private val searchHistoryItems = mutableListOf<String>()
+    private val watchlistItems = linkedMapOf<String, VideoWatchItem>()
+    private val checkpoints = linkedMapOf<String, VideoEpisodeCheckpoint>()
     private val selectedSources = linkedMapOf<String, String>()
     private val sourceScores = linkedMapOf<String, Int>()
     private val downloads = linkedMapOf<String, VideoDownloadTask>()
@@ -62,6 +64,78 @@ class VideoLibraryRepository(
 
     /** The newest entry for each title, bounded for compact home-screen history. */
     fun recentViewingHistory(): List<VideoRecentViewing> = recentViewingItems.toList()
+
+    fun watchlist(): List<VideoWatchItem> = watchlistItems.values.sortedByDescending(VideoWatchItem::addedAtMillis)
+
+    fun toggleWatchTitle(title: VideoTitle, now: Long): Boolean {
+        val key = videoWatchTitleKey(title)
+        if (watchlistItems.remove(key) == null) {
+            if (watchlistItems.size >= MAX_WATCH_TITLES || videoPageRoute(title.detailUrl) == null) return false
+            watchlistItems[key] = VideoWatchItem(key, title, now)
+        }
+        persist()
+        return true
+    }
+
+    fun removeWatchItem(id: String) {
+        if (watchlistItems.remove(id) != null) persist()
+    }
+
+    fun acknowledgeWatchUpdate(id: String) {
+        val item = watchlistItems[id] ?: return
+        if (!item.hasUpdate) return
+        watchlistItems[id] = item.copy(seenThroughEpisode = item.latestEpisodeNumber)
+        persist()
+    }
+
+    fun observeWatchItem(expected: VideoWatchItem, sourceId: String?, episode: Int?, now: Long) {
+        val item = watchlistItems[expected.id]?.takeIf { it.addedAtMillis == expected.addedAtMillis } ?: return
+        val sameSource = item.trackedSourceId != null && item.trackedSourceId == sourceId
+        watchlistItems[item.id] = if (sourceId == null || episode == null ||
+            (sameSource && episode < (item.latestEpisodeNumber ?: 0))) {
+            item.copy(lastCheckedAtMillis = now, status = VideoWatchStatus.Unavailable)
+        } else {
+            item.copy(
+                latestEpisodeNumber = episode,
+                seenThroughEpisode = item.seenThroughEpisode?.takeIf { sameSource } ?: episode,
+                trackedSourceId = sourceId,
+                lastCheckedAtMillis = now,
+                status = VideoWatchStatus.Checked
+            )
+        }
+        persist()
+    }
+
+    fun episodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode): Long =
+        checkpoints[videoEpisodeCheckpointKey(title, source, episode)]?.positionMs ?: 0L
+
+    fun recordEpisodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode, positionMs: Long, now: Long) {
+        val key = videoEpisodeCheckpointKey(title, source, episode)
+        val position = positionMs.coerceIn(0L, MAX_VIDEO_POSITION_MS)
+        if ((checkpoints[key]?.positionMs ?: 0L) == position) return
+        checkpoints[key] = VideoEpisodeCheckpoint(key, position, now)
+        pruneCheckpoints()
+        fun updateIfCurrent(item: VideoRecentViewing): VideoRecentViewing =
+            if (item.titleId == title.id && item.sourceId == source.id && item.episodeId == episode.id) {
+                item.copy(positionMillis = position)
+            } else item
+        recentViewing = recentViewing?.let(::updateIfCurrent)
+        recentViewingItems.replaceAll(::updateIfCurrent)
+        persist()
+    }
+
+    fun exportTransfer(): VideoLibraryTransfer = VideoLibraryTransfer(watchlist(), recentViewingHistory(), checkpoints.values.toList())
+
+    fun mergeTransfer(transfer: VideoLibraryTransfer) {
+        val merged = normalizeRecentViewingItems(recentViewingItems + transfer.recentViewing)
+        recentViewingItems.clear()
+        recentViewingItems += merged
+        recentViewing = merged.firstOrNull()
+        transfer.watchlist.forEach(::mergeWatchItem)
+        transfer.checkpoints.forEach(::mergeCheckpoint)
+        pruneCheckpoints()
+        persist()
+    }
 
     /** Records an intentional, non-blank search query in most-recent-first order. */
     fun recordSearchQuery(query: String) {
@@ -198,6 +272,9 @@ class VideoLibraryRepository(
                 downloads.putIfAbsent(task.directUrlHash, task)
             }
         }
+        snapshot.watchlist.forEach(::mergeWatchItem)
+        snapshot.checkpoints.forEach(::mergeCheckpoint)
+        pruneCheckpoints()
     }
 
     private fun persist() {
@@ -206,7 +283,9 @@ class VideoLibraryRepository(
             selectedSources = selectedSources.toMap(),
             downloads = downloads.values.toList(),
             recentViewingHistory = recentViewingItems.toList(),
-            searchHistory = searchHistoryItems.toList()
+            searchHistory = searchHistoryItems.toList(),
+            watchlist = watchlist(),
+            checkpoints = checkpoints.values.toList()
         )
         scope.launch {
             persistMutex.withLock { persistence.save(snapshot) }
@@ -237,6 +316,30 @@ class VideoLibraryRepository(
     private fun isValidRecentViewing(item: VideoRecentViewing): Boolean =
         item.titleId.isNotBlank() && item.titleName.isNotBlank() &&
             item.sourceId.isNotBlank() && item.episodeId.isNotBlank()
+
+    private fun mergeWatchItem(incoming: VideoWatchItem) {
+        if (videoPageRoute(incoming.title.detailUrl) == null || incoming.title.name.isBlank()) return
+        val key = videoWatchTitleKey(incoming.title)
+        val existing = watchlistItems[key]
+        if (existing == null && watchlistItems.size >= MAX_WATCH_TITLES) return
+        if (existing == null || incoming.lastCheckedAtMillis > existing.lastCheckedAtMillis) {
+            watchlistItems[key] = incoming.copy(id = key)
+        }
+    }
+
+    private fun mergeCheckpoint(incoming: VideoEpisodeCheckpoint) {
+        if (!incoming.key.matches(Regex("[a-f0-9]{64}")) || incoming.positionMs !in 0L..MAX_VIDEO_POSITION_MS) return
+        if (incoming.updatedAtMillis > (checkpoints[incoming.key]?.updatedAtMillis ?: -1L)) {
+            checkpoints[incoming.key] = incoming
+        }
+    }
+
+    private fun pruneCheckpoints() {
+        if (checkpoints.size <= MAX_EPISODE_CHECKPOINTS) return
+        val evicted = checkpoints.values.sortedBy(VideoEpisodeCheckpoint::updatedAtMillis)
+            .take(checkpoints.size - MAX_EPISODE_CHECKPOINTS)
+        evicted.forEach { checkpoints.remove(it.key) }
+    }
 
     /**
      * Domains rotate, so the title URL host is deliberately ignored. Combining
@@ -279,7 +382,9 @@ data class VideoLibrarySnapshot(
     val selectedSources: Map<String, String> = emptyMap(),
     val downloads: List<VideoDownloadTask> = emptyList(),
     val recentViewingHistory: List<VideoRecentViewing> = emptyList(),
-    val searchHistory: List<String> = emptyList()
+    val searchHistory: List<String> = emptyList(),
+    val watchlist: List<VideoWatchItem> = emptyList(),
+    val checkpoints: List<VideoEpisodeCheckpoint> = emptyList()
 )
 
 internal const val MAX_RECENT_VIEWING_TITLES = 6

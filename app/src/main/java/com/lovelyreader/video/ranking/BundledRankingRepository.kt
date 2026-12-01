@@ -1,7 +1,6 @@
 package com.lovelyreader.video.ranking
 
 import android.content.Context
-import android.content.res.AssetManager
 import android.util.Log
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -34,7 +33,26 @@ class BundledRankingRepository(
         // heap before the ranking screen could render.  The runtime index is
         // small; item rows are streamed from a gzipped JSON-lines asset only
         // for the current request.
-        RankingCatalog(appContext.assets, appContext.assets.open(CATALOG_INDEX).bufferedReader(Charsets.UTF_8).use { it.readText() })
+        val indexJson = appContext.assets.open(CATALOG_INDEX).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val itemAsset = JSONObject(indexJson).optString("itemAsset", CATALOG_ITEMS_ASSET)
+        RankingCatalog(
+            indexJson = indexJson,
+            openRows = {
+                // Android's asset packer transparently strips a source `.gz`
+                // suffix and stores the bytes with normal ZIP deflate
+                // compression. The runtime therefore reads JSON-lines
+                // directly from the packaged asset.
+                BufferedReader(
+                    InputStreamReader(
+                        runCatching { appContext.assets.open(itemAsset) }
+                            .getOrElse { appContext.assets.open(itemAsset.removeSuffix(".gz")) },
+                        Charsets.UTF_8
+                    ),
+                    32 * 1024
+                )
+            },
+            hasBundledPoster = { path -> runCatching { appContext.assets.open(path).use { } }.isSuccess }
+        )
     }
 
     override suspend fun loadCapabilities(): Result<RankingCapabilities> = withContext(Dispatchers.IO) {
@@ -67,9 +85,10 @@ class BundledRankingRepository(
     }
 }
 
-private class RankingCatalog(
-    private val assets: AssetManager,
-    indexJson: String
+internal class RankingCatalog(
+    indexJson: String,
+    private val openRows: () -> BufferedReader,
+    private val hasBundledPoster: (String) -> Boolean = { false }
 ) {
     private val root = JSONObject(indexJson)
     private val catalogVersion = root.optString("catalogVersion", "unknown")
@@ -79,7 +98,6 @@ private class RankingCatalog(
         .takeIf(String::isNotBlank)
         ?.let { value -> runCatching { Instant.parse(value).toEpochMilli() }.getOrNull() }
     private val itemCount = root.optInt("itemCount", 0)
-    private val itemAsset = root.optString("itemAsset", CATALOG_ITEMS_ASSET)
     private val sourceStatuses = root.optJSONArray("sourceStatuses") ?: JSONArray()
     private val coverage = root.optJSONObject("coverage") ?: error("missing catalog coverage")
     private val metadataCoverage = root.optJSONObject("metadataCoverage")
@@ -90,7 +108,11 @@ private class RankingCatalog(
         root.optJSONObject("capabilities")?.toString() ?: error("missing catalog capabilities")
     ).getOrThrow()
 
-    fun snapshot(request: RankingRequest, now: Long): RankingSnapshot {
+    fun snapshot(
+        request: RankingRequest,
+        now: Long,
+        freshnessWindow: RankingFreshnessWindow = RankingFreshnessWindow.forBundled(now)
+    ): RankingSnapshot {
         require(request.boardId in capabilities.normalizedBoards().map { it.id }) { "unsupported board" }
         require(request.mediaType in capabilities.normalizedMediaTypes()) { "unsupported media type" }
         require(request.period == null || request.period in capabilities.normalizedPeriods().map { it.id }) { "unsupported period" }
@@ -119,8 +141,15 @@ private class RankingCatalog(
             now.coerceAtLeast(1L) - 60_000L
         )
         val generatedAt = Instant.ofEpochMilli(asOfMillis)
-        val expiresAt = Instant.ofEpochMilli(now.coerceAtLeast(1L) + FRESH_MILLIS)
-        val staleUntil = Instant.ofEpochMilli(now.coerceAtLeast(1L) + STALE_MILLIS)
+        val expiresAtMillis = freshnessWindow.expiresAtMillis.coerceAtLeast(generatedAt.toEpochMilli())
+        val staleUntilMillis = freshnessWindow.staleUntilMillis.coerceAtLeast(expiresAtMillis)
+        val freshness = when {
+            now < expiresAtMillis -> RankingFreshness.FRESH
+            now <= staleUntilMillis -> RankingFreshness.STALE
+            else -> RankingFreshness.EXPIRED
+        }
+        val expiresAt = Instant.ofEpochMilli(expiresAtMillis)
+        val staleUntil = Instant.ofEpochMilli(staleUntilMillis)
         val snapshotJson = JSONObject()
             .put("schemaVersion", 1)
             .put("requestId", "bundled-${digest(request.toString())}")
@@ -134,7 +163,7 @@ private class RankingCatalog(
             .put("dataAsOf", generatedAt.toString())
             .put("expiresAt", expiresAt.toString())
             .put("staleUntil", staleUntil.toString())
-            .put("freshness", "FRESH")
+            .put("freshness", freshness.name)
             .put("availability", if (entries.isEmpty()) "EMPTY" else "AVAILABLE")
             .put("coverage", JSONObject(coverage.toString()))
             .put("sourceStatuses", JSONArray(sourceStatuses.toString()))
@@ -209,22 +238,8 @@ private class RankingCatalog(
     private fun attachBundledPosterIfPresent(item: JSONObject): JSONObject {
         if (!item.isNull("posterUrl")) return item
         val path = bundledPosterAssetPath(item.optString("canonicalId")) ?: return item
-        return runCatching {
-            assets.open(path).use { item.put("posterUrl", "asset://$path") }
-            item
-        }.getOrDefault(item)
+        return if (hasBundledPoster(path)) item.put("posterUrl", "asset://$path") else item
     }
-
-    private fun openRows(): BufferedReader = BufferedReader(
-        // Android's asset packer transparently strips a source `.gz` suffix
-        // and stores the bytes with normal ZIP deflate compression.  The
-        // runtime therefore reads the resulting JSON-lines stream directly.
-        InputStreamReader(openItemAsset(), Charsets.UTF_8),
-        32 * 1024
-    )
-
-    private fun openItemAsset() = runCatching { assets.open(itemAsset) }
-        .getOrElse { assets.open(itemAsset.removeSuffix(".gz")) }
 
     private fun filtersJson(request: RankingRequest): JSONObject = JSONObject()
         .put("period", request.period ?: JSONObject.NULL)
@@ -245,11 +260,28 @@ private class RankingCatalog(
         .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
         .take(16)
 
-    private companion object {
-        const val FRESH_MILLIS = 24L * 60L * 60L * 1000L
-        const val STALE_MILLIS = 72L * 60L * 60L * 1000L
+}
+
+/**
+ * The feed's own publication timestamps drive freshness.  The bundled
+ * catalogue intentionally remains fresh for the current app session, while
+ * a downloaded feed can become stale without pretending that old data is a
+ * newly generated snapshot.
+ */
+internal data class RankingFreshnessWindow(
+    val expiresAtMillis: Long,
+    val staleUntilMillis: Long
+) {
+    companion object {
+        fun forBundled(now: Long): RankingFreshnessWindow = RankingFreshnessWindow(
+            expiresAtMillis = now.coerceAtLeast(1L) + FRESH_MILLIS,
+            staleUntilMillis = now.coerceAtLeast(1L) + STALE_MILLIS
+        )
     }
 }
+
+private const val FRESH_MILLIS = 24L * 60L * 60L * 1000L
+private const val STALE_MILLIS = 72L * 60L * 60L * 1000L
 
 /**
  * Resolve the explicit year filter without inferring one from the period tab.

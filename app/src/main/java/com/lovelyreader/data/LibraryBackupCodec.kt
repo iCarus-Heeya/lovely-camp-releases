@@ -1,12 +1,17 @@
 package com.lovelyreader.data
 
+import com.lovelyreader.video.VideoLibraryJson
+import com.lovelyreader.video.VideoLibraryTransfer
 import java.security.MessageDigest
 import org.json.JSONObject
 
 object LibraryBackupCodec {
     private const val FORMAT_VERSION = 1
+    private const val FORMAT_WITH_DRAMA = 2
 
-    fun encode(snapshot: LibrarySnapshot): String {
+    data class Contents(val books: LibrarySnapshot, val drama: VideoLibraryTransfer?)
+
+    fun encode(snapshot: LibrarySnapshot, drama: VideoLibraryTransfer? = null): String {
         val encoded = LibrarySnapshotCodec().encode(snapshot)
         val payload = JSONObject()
             .put("books", encoded.books)
@@ -21,19 +26,23 @@ object LibraryBackupCodec {
             .put("readerLineSpacing", encoded.readerLineSpacing)
             .put("readerNightMode", encoded.readerNightMode)
             .put("appTheme", encoded.appTheme)
+        if (drama != null) payload.put("drama", VideoLibraryJson.encodeTransfer(drama))
         return JSONObject()
-            .put("version", FORMAT_VERSION)
+            .put("version", if (drama == null) FORMAT_VERSION else FORMAT_WITH_DRAMA)
             .put("sha256", sha256(payload.toString()))
             .put("payload", payload)
             .toString()
     }
 
-    fun decode(raw: String): Result<LibrarySnapshot> = runCatching {
+    fun decode(raw: String): Result<LibrarySnapshot> = decodeContents(raw).map(Contents::books)
+
+    fun decodeContents(raw: String): Result<Contents> = runCatching {
         val root = JSONObject(raw)
-        require(root.optInt("version") == FORMAT_VERSION) { "备份格式版本不支持" }
+        val version = root.optInt("version")
+        require(version == FORMAT_VERSION || version == FORMAT_WITH_DRAMA) { "备份格式版本不支持" }
         val payload = root.getJSONObject("payload")
         require(root.optString("sha256") == sha256(payload.toString())) { "备份校验失败" }
-        LibrarySnapshotCodec().decode(
+        val books = LibrarySnapshotCodec().decode(
             EncodedLibrarySnapshot(
                 books = payload.optString("books"),
                 progress = payload.optString("progress"),
@@ -49,6 +58,8 @@ object LibraryBackupCodec {
                 appTheme = payload.optString("appTheme")
             )
         )
+        val drama = if (version == FORMAT_WITH_DRAMA) VideoLibraryJson.decodeTransfer(payload.getJSONObject("drama")) else null
+        Contents(books, drama)
     }
 
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")

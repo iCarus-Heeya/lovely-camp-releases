@@ -25,6 +25,15 @@ class EpisodeNavigationTest {
         assertEquals(AdjacentEpisodes(null, null), adjacentEpisodes(two, listOf(other)))
     }
 
+    @Test
+    fun `resume position is clamped and completed episodes restart`() {
+        assertEquals(0L, safeResumePositionMillis(0L, 60_000L))
+        assertEquals(32_000L, safeResumePositionMillis(32_000L, 60_000L))
+        assertEquals(0L, safeResumePositionMillis(59_500L, 60_000L))
+        assertEquals(0L, safeResumePositionMillis(90_000L, 60_000L))
+        assertEquals(0L, safeResumePositionMillis(32_000L, 0L))
+    }
+
     private fun episode(source: String, position: Int) = VideoEpisode(
         id = "$source-$position",
         sourceId = source,

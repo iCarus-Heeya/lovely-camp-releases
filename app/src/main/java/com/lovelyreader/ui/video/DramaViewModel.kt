@@ -18,6 +18,13 @@ import com.lovelyreader.video.mergeVideoTitleMetadata
 import com.lovelyreader.video.VideoEpisode
 import com.lovelyreader.video.VideoMediaLink
 import com.lovelyreader.video.VideoRecentViewing
+import com.lovelyreader.video.VideoWatchItem
+import com.lovelyreader.video.VideoLibraryTransfer
+import com.lovelyreader.video.latestNumberedVideoEpisode
+import com.lovelyreader.video.videoEpisodeCheckpointKey
+import com.lovelyreader.video.videoPageRoute
+import com.lovelyreader.video.videoSourceKey
+import com.lovelyreader.video.videoWatchTitleKey
 import com.lovelyreader.video.isTransientVideoNetworkFailure
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -31,6 +38,7 @@ import kotlinx.coroutines.sync.withLock
 import java.net.URI
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Injectable boundary around [VideoSiteResolver] so the screen never depends on fetching details. */
 fun interface DramaRootResolver {
@@ -51,6 +59,15 @@ interface DramaLibrary {
     fun recordSearchQuery(query: String) = Unit
     fun searchHistory(): List<String> = emptyList()
     fun clearSearchHistory() = Unit
+    fun watchlist(): List<VideoWatchItem> = emptyList()
+    fun toggleWatchTitle(title: VideoTitle, now: Long): Boolean = false
+    fun removeWatchItem(id: String) = Unit
+    fun acknowledgeWatchUpdate(id: String) = Unit
+    fun observeWatchItem(item: VideoWatchItem, source: String?, latest: Int?, now: Long) = Unit
+    fun episodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode): Long = 0L
+    fun recordEpisodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode, position: Long, now: Long) = Unit
+    fun mergeTransfer(transfer: VideoLibraryTransfer) = Unit
+    fun exportTransfer(): VideoLibraryTransfer = VideoLibraryTransfer()
     fun recordSourceResult(titleId: String, sourceId: String, success: Boolean)
     fun orderSources(titleId: String, sources: List<VideoSource>): List<VideoSource>
     fun enqueueDownload(titleId: String, sourceId: String, episodeId: String, directUrl: String): VideoDownloadTask
@@ -93,12 +110,25 @@ class VideoLibraryDramaStore(
     }
 
     override fun recordViewing(title: VideoTitle, source: VideoSource, episode: VideoEpisode) {
-        repository.recordViewing(title, source, episode, positionMillis = 0L, viewedAtMillis = System.currentTimeMillis())
+        repository.recordViewing(title, source, episode, repository.episodePosition(title, source, episode), System.currentTimeMillis())
     }
 
     override fun recentViewing(): VideoRecentViewing? = repository.recentViewing()
 
     override fun recentViewingHistory(): List<VideoRecentViewing> = repository.recentViewingHistory()
+
+    override fun watchlist(): List<VideoWatchItem> = repository.watchlist()
+    override fun toggleWatchTitle(title: VideoTitle, now: Long): Boolean = repository.toggleWatchTitle(title, now)
+    override fun removeWatchItem(id: String) = repository.removeWatchItem(id)
+    override fun acknowledgeWatchUpdate(id: String) = repository.acknowledgeWatchUpdate(id)
+    override fun observeWatchItem(item: VideoWatchItem, source: String?, latest: Int?, now: Long) =
+        repository.observeWatchItem(item, source, latest, now)
+    override fun episodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode): Long =
+        repository.episodePosition(title, source, episode)
+    override fun recordEpisodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode, position: Long, now: Long) =
+        repository.recordEpisodePosition(title, source, episode, position, now)
+    override fun mergeTransfer(transfer: VideoLibraryTransfer) = repository.mergeTransfer(transfer)
+    override fun exportTransfer() = repository.exportTransfer()
 
     override fun recordSearchQuery(query: String) {
         repository.recordSearchQuery(query)
@@ -158,7 +188,9 @@ data class DramaPlaybackUiState(
     val media: VideoMediaLink? = null,
     val posterUrl: String? = null,
     val isLoading: Boolean = false,
-    val message: String = ""
+    val message: String = "",
+    val initialPositionMs: Long = 0L,
+    val playbackToken: Int = 0
 )
 
 /**
@@ -208,6 +240,16 @@ class DramaViewModel(
 
     private val _searchHistory = MutableStateFlow(library.searchHistory())
     val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    private val _watchlist = MutableStateFlow(library.watchlist())
+    val watchlist: StateFlow<List<VideoWatchItem>> = _watchlist.asStateFlow()
+    private val _watchlistRefreshing = MutableStateFlow(false)
+    val watchlistRefreshing: StateFlow<Boolean> = _watchlistRefreshing.asStateFlow()
+    private val _watchlistMessage = MutableStateFlow("")
+    val watchlistMessage: StateFlow<String> = _watchlistMessage.asStateFlow()
+    private val playbackOwners = linkedMapOf<Int, PlaybackOwner>()
+    private var attemptedEpisodeTitle: Pair<String, String>? = null
+    private val attemptedPlaybackSources = linkedSetOf<String>()
 
     private var rootRequest = 0
     private var searchRequest = 0
@@ -264,6 +306,7 @@ class DramaViewModel(
                     _selectedTitle.value.detail?.sources?.firstOrNull { it.id == sourceId }
                         ?.let { source -> selectSource(source, preservePlayback) }
                 }
+                refreshWatchlist(force = false)
             }
         }
     }
@@ -377,6 +420,8 @@ class DramaViewModel(
         pendingPlaybackEpisode = null
         pendingSourcePreservesPlayback = false
         unavailablePlaybackSources.clear()
+        attemptedEpisodeTitle = null
+        attemptedPlaybackSources.clear()
         if (root == null && rootStatus.value.isRefreshing) {
             pendingTitle = title
             _selectedTitle.value = DramaDetailUiState(isLoading = true, message = "正在连接片源后加载详情…")
@@ -391,8 +436,14 @@ class DramaViewModel(
             return
         }
         _selectedTitle.value = DramaDetailUiState(isLoading = true, message = "正在加载播放源…")
+        val watched = isWatchedTitle(title)
         scope.launch {
-            val result = runCatchingCancellable { adapter.loadDetail(root, title.detailUrl) }
+            val result = runCatchingCancellable {
+                val url = if (watched) rebindSavedTitleUrl(root, title.detailUrl) else title.detailUrl
+                adapter.loadDetail(root, url)?.takeIf {
+                    !watched || it.title.name.trim().equals(title.name.trim(), ignoreCase = true)
+                }
+            }
             if (request != detailRequest) return@launch
             val detail = result.getOrNull()
             if (detail == null) {
@@ -412,6 +463,10 @@ class DramaViewModel(
             val orderedSources = library.orderSources(mergedTitle.id, detail.sources.map { it.copy(titleId = mergedTitle.id) })
             val orderedDetail = detail.copy(title = mergedTitle, sources = orderedSources)
             _selectedTitle.value = DramaDetailUiState(detail = orderedDetail, message = "请选择播放源")
+            if (watched) {
+                library.acknowledgeWatchUpdate(videoWatchTitleKey(title))
+                _watchlist.value = library.watchlist()
+            }
             val selected = orderedSources.firstOrNull { it.id == library.selectedSourceId(mergedTitle.id) }
                 ?: orderedSources.firstOrNull()
             if (selected == null) {
@@ -566,7 +621,8 @@ class DramaViewModel(
         } else {
             detail.sources
         }.filter { it.id != current.id && it.id !in unavailablePlaybackSources }
-        val next = candidates.firstOrNull() ?: return false
+        val next = candidates.firstOrNull { it.id !in attemptedPlaybackSources }
+            ?: candidates.firstOrNull() ?: return false
         unavailablePlaybackSources += current.id
         return beginPlaybackSourceSwitch(next, episode)
     }
@@ -646,8 +702,16 @@ class DramaViewModel(
             _playback.value = DramaPlaybackUiState(message = "这一集暂时无法播放")
             return
         }
-        val titleName = selectedTitle.value.detail?.title?.name
-        val posterUrl = selectedTitle.value.detail?.title?.posterUrl
+        val title = selectedTitle.value.detail?.title ?: return
+        val titleName = title.name
+        val posterUrl = title.posterUrl
+        val episodeIdentity = videoWatchTitleKey(title) to dramaEpisodeDisplayLabel(episode.label)
+        if (attemptedEpisodeTitle != episodeIdentity) {
+            attemptedEpisodeTitle = episodeIdentity
+            attemptedPlaybackSources.clear()
+            unavailablePlaybackSources.clear()
+        }
+        attemptedPlaybackSources += source.id
         val request = ++playbackRequest
         _playback.value = DramaPlaybackUiState(
             titleName = titleName,
@@ -678,10 +742,17 @@ class DramaViewModel(
                 )
             } else {
                 unavailablePlaybackSources.remove(source.id)
-                library.recordSourceResult(selectedTitle.value.detail?.title?.id ?: return@launch, source.id, success = true)
-                library.recordViewing(selectedTitle.value.detail?.title ?: return@launch, source, episode)
+                library.recordSourceResult(title.id, source.id, success = true)
+                val owner = PlaybackOwner(title, source, episode)
+                playbackOwners.entries.removeAll { it.value.key == owner.key }
+                playbackOwners[request] = owner
+                while (playbackOwners.size > 6) playbackOwners.remove(playbackOwners.keys.first())
+                library.recordViewing(title, source, episode)
                 refreshRecentViewingState()
-                DramaPlaybackUiState(titleName = titleName, episode = episode, media = media, posterUrl = posterUrl)
+                DramaPlaybackUiState(
+                    titleName = titleName, episode = episode, media = media, posterUrl = posterUrl,
+                    playbackToken = request, initialPositionMs = library.episodePosition(title, source, episode)
+                )
             }
         }
     }
@@ -705,6 +776,106 @@ class DramaViewModel(
     fun clearSearchHistory() {
         library.clearSearchHistory()
         _searchHistory.value = library.searchHistory()
+    }
+
+    private data class PlaybackOwner(val title: VideoTitle, val source: VideoSource, val episode: VideoEpisode) {
+        val key = videoEpisodeCheckpointKey(title, source, episode)
+    }
+
+    /** A final disposal callback can arrive after switching away from this episode. */
+    fun recordPlaybackPosition(playbackToken: Int, positionMs: Long) {
+        val owner = playbackOwners[playbackToken] ?: return
+        library.recordEpisodePosition(owner.title, owner.source, owner.episode, positionMs, System.currentTimeMillis())
+        refreshRecentViewingState()
+    }
+
+    fun restoreDramaBackup(transfer: VideoLibraryTransfer) {
+        playbackOwners.clear()
+        library.mergeTransfer(transfer)
+        _watchlist.value = library.watchlist()
+        refreshRecentViewingState()
+    }
+
+    fun dramaBackup(): VideoLibraryTransfer = library.exportTransfer()
+
+    fun isWatchedTitle(title: VideoTitle): Boolean =
+        watchlist.value.any { it.id == videoWatchTitleKey(title) }
+
+    fun toggleWatchTitle() {
+        val title = selectedTitle.value.detail?.title ?: return
+        if (library.toggleWatchTitle(title, System.currentTimeMillis())) {
+            _watchlist.value = library.watchlist()
+            _watchlistMessage.value = ""
+            if (isWatchedTitle(title)) refreshWatchlist(force = false)
+        } else {
+            _watchlistMessage.value = "暂时无法收藏这部剧。想看列表最多保留 60 部。"
+        }
+    }
+
+    fun removeWatchItem(item: VideoWatchItem) {
+        library.removeWatchItem(item.id)
+        _watchlist.value = library.watchlist()
+    }
+
+    fun openWatchItem(item: VideoWatchItem) {
+        openTitle(item.title)
+    }
+
+    fun refreshWatchlist(force: Boolean = true) {
+        if (watchlistRefreshing.value || watchlist.value.isEmpty()) return
+        val root = rootStatus.value.root
+        val adapter = siteAdapter
+        if (root == null || adapter == null) {
+            _watchlistMessage.value = "暂时连不上片源，无法检查更新。"
+            return
+        }
+        val now = System.currentTimeMillis()
+        val candidates = watchlist.value
+            .filter { force || now - it.lastCheckedAtMillis >= 30 * 60 * 1000L }
+            .sortedBy(VideoWatchItem::lastCheckedAtMillis)
+        if (candidates.isEmpty()) return
+        _watchlistRefreshing.value = true
+        _watchlistMessage.value = ""
+        scope.launch {
+            var checked = 0
+            var unavailable = 0
+            val batch = candidates.take(6)
+            try {
+                for (item in batch) {
+                    if (rootStatus.value.root?.url != root.url) break
+                    val found = withTimeoutOrNull(4_500L) {
+                        runCatchingCancellable { checkWatchItem(adapter, root, item) }.getOrNull()
+                    }
+                    if (rootStatus.value.root?.url != root.url) break
+                    library.observeWatchItem(item, found?.first, found?.second, System.currentTimeMillis())
+                    _watchlist.value = library.watchlist()
+                    checked++
+                    if (found == null) unavailable++
+                }
+            } finally {
+                _watchlistRefreshing.value = false
+                val pending = candidates.size - checked
+                _watchlistMessage.value = buildList {
+                    if (unavailable > 0) add("${unavailable} 部暂时查不到更新")
+                    if (pending > 0) add("还有 ${pending} 部待查，可继续检查")
+                    if (isEmpty() && force) add("已检查 ${checked} 部")
+                }.joinToString(" · ")
+            }
+        }
+    }
+
+    private suspend fun checkWatchItem(
+        adapter: VideoSiteAdapter,
+        root: VideoSiteRoot,
+        item: VideoWatchItem
+    ): Pair<String, Int>? {
+        val detail = adapter.loadDetail(root, rebindSavedTitleUrl(root, item.title.detailUrl)) ?: return null
+        if (!detail.title.name.trim().equals(item.title.name.trim(), ignoreCase = true)) return null
+        fun sourceKey(source: VideoSource) = "${videoSourceKey(source.id)}:${source.label.trim()}"
+        val source = detail.sources.firstOrNull { sourceKey(it) == item.trackedSourceId } ?: detail.sources.firstOrNull()
+            ?: return null
+        val episode = latestNumberedVideoEpisode(adapter.loadEpisodes(root, source)) ?: return null
+        return sourceKey(source) to episode
     }
 
     /** Re-enters the normal title/source/episode pipeline without exposing a stored raw media URL. */
@@ -787,12 +958,9 @@ class DramaViewModel(
 
     /** Provider domains can rotate; retain only the title path when restoring stored metadata. */
     private fun rebindSavedTitleUrl(root: VideoSiteRoot, savedUrl: String): String {
-        val saved = runCatching { URI(savedUrl) }.getOrNull()
-            ?.takeIf { it.isAbsolute && it.host != null }
-            ?: return savedUrl
+        val route = videoPageRoute(savedUrl) ?: return savedUrl
         val rootUri = runCatching { URI(root.url) }.getOrNull() ?: return savedUrl
-        val rootRelative = URI(null, null, saved.rawPath ?: "/", saved.rawQuery, null)
-        return rootUri.resolve(rootRelative).toString()
+        return rootUri.resolve(route).toString()
     }
 
     private fun matchesSavedSource(candidateId: String, savedId: String): Boolean =

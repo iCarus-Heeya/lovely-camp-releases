@@ -1680,9 +1680,9 @@ fun SettingsScreen(
 @Composable
 private fun BackupPanel(onExportBackup: () -> Unit, onImportBackup: () -> Unit, message: String) {
     SoftPanel {
-        Text("书架备份", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
+        Text("营地备份", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
         Text(
-            "导出书架、阅读进度、书签和小纸条；导入前会校验备份完整性。",
+            "导出书架、书签、想看清单和阅读及观看进度。导入前会校验文件完整性。",
             color = appColors().cocoa.copy(alpha = .72f)
         )
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {

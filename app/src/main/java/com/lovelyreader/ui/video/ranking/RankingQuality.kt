@@ -1,6 +1,10 @@
 package com.lovelyreader.ui.video.ranking
 
 import com.lovelyreader.video.ranking.RankingEntry
+import com.lovelyreader.video.ranking.RankingDataSource
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 /**
  * Describes which user-visible fields are actually usable on a ranking card.
@@ -52,6 +56,23 @@ internal data class RankingVisualContract(
 )
 
 internal val rankingVisualContract = RankingVisualContract()
+
+internal fun rankingDataSourceLabel(source: RankingDataSource): String = when (source) {
+    RankingDataSource.NETWORK -> "在线数据"
+    RankingDataSource.CACHE_FRESH -> "在线缓存"
+    RankingDataSource.CACHE_STALE -> "离线缓存"
+    RankingDataSource.BUNDLED -> "内置快照"
+    RankingDataSource.EMPTY -> "暂无数据"
+}
+
+/** The date is derived from the feed's dataAsOf, never from the local clock. */
+internal fun rankingDataAsOfLabel(epochMillis: Long): String = runCatching {
+    RANKING_DATA_AS_OF_FORMATTER.format(Instant.ofEpochMilli(epochMillis))
+}.getOrElse { "日期未知" }
+
+private val RANKING_DATA_AS_OF_FORMATTER: DateTimeFormatter = DateTimeFormatter
+    .ofPattern("yyyy-MM-dd HH:mm")
+    .withZone(ZoneId.systemDefault())
 
 internal fun rankingMetadataQuality(
     entry: RankingEntry,

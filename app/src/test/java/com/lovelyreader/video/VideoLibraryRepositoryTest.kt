@@ -6,10 +6,64 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VideoLibraryRepositoryTest {
+    @Test
+    fun `watchlist alerts only when the same source has more regular episodes`() = runTest {
+        val persistence = InMemoryVideoLibraryPersistence()
+        val repository = VideoLibraryRepository(persistence, this)
+        val title = VideoTitle("title", "追剧", "https://site.example/drama/42")
+        assertTrue(repository.toggleWatchTitle(title, 1L))
+        val item = repository.watchlist().single()
+        repository.observeWatchItem(item, "line-a", 8, 2L)
+        assertFalse(repository.watchlist().single().hasUpdate)
+        repository.observeWatchItem(item, "line-a", 9, 3L)
+        assertTrue(repository.watchlist().single().hasUpdate)
+        repository.observeWatchItem(item, null, null, 4L)
+        assertEquals(VideoWatchStatus.Unavailable, repository.watchlist().single().status)
+        assertEquals(9, repository.watchlist().single().latestEpisodeNumber)
+        repository.acknowledgeWatchUpdate(item.id)
+        repository.observeWatchItem(item, "line-b", 12, 5L)
+        advanceUntilIdle()
+        val restored = VideoLibraryRepository(persistence, this).watchlist().single()
+        assertFalse(restored.hasUpdate)
+        assertEquals(12, restored.latestEpisodeNumber)
+    }
+
+    @Test
+    fun `episode checkpoints persist independently of the most recently viewed entry`() = runTest {
+        val persistence = InMemoryVideoLibraryPersistence()
+        val repository = VideoLibraryRepository(persistence, this)
+        val title = VideoTitle("title", "追剧", "https://site.example/drama/42")
+        val source = VideoSource("title#source-a", title.id, "Line")
+        val other = source.copy(id = "title#source-b")
+        val first = VideoEpisode("first", source.id, "第1集", "https://site.example/episode/1", 1)
+        val second = first.copy(id = "second", label = "第2集", url = "https://site.example/episode/2", position = 2)
+
+        repository.recordViewing(title, source, first, 0L, 1L)
+        repository.recordViewing(title, source, second, 0L, 2L)
+        repository.recordEpisodePosition(title, source, first, 43_000L, 3L)
+        advanceUntilIdle()
+        val restored = VideoLibraryRepository(persistence, this)
+        assertEquals(second.id, restored.recentViewing()?.episodeId)
+        assertEquals(0L, restored.recentViewing()?.positionMillis)
+        assertEquals(43_000L, restored.episodePosition(title, source, first))
+        assertEquals(0L, restored.episodePosition(title, other, first.copy(sourceId = other.id)))
+    }
+
+    @Test
+    fun `episode checks ignore trailers and combined labels`() {
+        val template = VideoEpisode("one", "source", "", "https://site.example/watch", 1)
+        val episodes = listOf("第 8 集", "第9集", "99集预告", "第10-11集", "20261130", "加更 99").map {
+            template.copy(label = it)
+        }
+        assertEquals(9, latestNumberedVideoEpisode(episodes))
+    }
+
     @Test
     fun `successful source is preferred over a source with recent failures`() = runTest {
         val repository = VideoLibraryRepository(InMemoryVideoLibraryPersistence(), this)

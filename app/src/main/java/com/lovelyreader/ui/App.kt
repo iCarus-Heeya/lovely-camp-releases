@@ -76,6 +76,7 @@ import com.lovelyreader.video.VideoLibraryRepository
 import com.lovelyreader.video.VideoSiteResolver
 import com.lovelyreader.video.ranking.RankingRepository
 import com.lovelyreader.video.ranking.BundledRankingRepository
+import com.lovelyreader.video.ranking.OnlineRankingRepository
 import com.lovelyreader.update.AndroidAppUpdater
 import com.lovelyreader.update.UpdateDownloadPhase
 import com.lovelyreader.update.UpdateDownloadProgress
@@ -157,7 +158,7 @@ fun LovelyReaderApp(
     // TVmaze/IMDb metadata. It is a real release source, not a debug fixture;
     // the repository boundary remains compatible with a future hosted feed.
     val rankingRepository: RankingRepository = remember(appContext) {
-        BundledRankingRepository(appContext)
+        OnlineRankingRepository(appContext, BundledRankingRepository(appContext))
     }
     val rankingViewModel: RankingViewModel = viewModel {
         RankingViewModel(rankingRepository)
@@ -168,9 +169,11 @@ fun LovelyReaderApp(
         if (uri == null) return@rememberLauncherForActivityResult
         videoScope.launch {
             runCatching {
+                val books = viewModel.snapshotForBackup()
+                val drama = dramaViewModel.dramaBackup()
                 withContext(Dispatchers.IO) {
                     appContext.contentResolver.openOutputStream(uri)?.use { output ->
-                        output.write(LibraryBackupCodec.encode(viewModel.snapshotForBackup()).toByteArray(Charsets.UTF_8))
+                        output.write(LibraryBackupCodec.encode(books, drama).toByteArray(Charsets.UTF_8))
                     } ?: error("无法写入备份文件")
                 }
             }.onSuccess { backupMessage = "备份已导出" }
@@ -187,9 +190,10 @@ fun LovelyReaderApp(
                     appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                         ?: error("无法读取备份文件")
                 }
-                LibraryBackupCodec.decode(raw).getOrThrow()
+                LibraryBackupCodec.decodeContents(raw).getOrThrow()
             }.onSuccess {
-                viewModel.restoreBackup(it)
+                viewModel.restoreBackup(it.books)
+                it.drama?.let(dramaViewModel::restoreDramaBackup)
                 backupMessage = "备份已恢复"
             }.onFailure { backupMessage = "备份恢复失败：${it.message.orEmpty()}" }
         }

@@ -5,6 +5,7 @@ import com.lovelyreader.ui.video.DramaLibrary
 import com.lovelyreader.ui.video.DramaRequestError
 import com.lovelyreader.ui.video.DramaRootResolver
 import com.lovelyreader.ui.video.DramaViewModel
+import com.lovelyreader.ui.video.VideoLibraryDramaStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -18,6 +19,39 @@ import org.junit.Test
 import java.io.IOException
 
 class DramaViewModelTest {
+    @Test
+    fun `opening a saved episode restores its checkpoint and ignores a superseded playback token`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/title/drama")
+        val source = VideoSource("source", title.id, "线路一")
+        val episode = VideoEpisode("one", source.id, "第1集", "https://video.example/one", 0, title.id)
+        val media = VideoMediaLink("https://media.example/one.mp4")
+        val repository = VideoLibraryRepository(object : VideoLibraryPersistence {
+            override fun load(): VideoLibrarySnapshot? = null
+            override suspend fun save(snapshot: VideoLibrarySnapshot) = Unit
+        }, this)
+        val root = VideoSiteRoot("https://video.example", 1L)
+        val viewModel = DramaViewModel(
+            FakeResolver(VideoRootResolution(root, VideoRootResolutionStatus.RESOLVED, "ok")),
+            FakeAdapter(VideoTitleDetail(title, listOf(source)), mapOf(source.id to listOf(episode)), mapOf(episode.id to media)),
+            VideoLibraryDramaStore(repository), FakeDownloadEnqueuer(), this
+        )
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(episode)
+        advanceUntilIdle()
+        val firstToken = viewModel.playback.value.playbackToken
+        viewModel.recordPlaybackPosition(firstToken, 23_000L)
+        viewModel.closePlayback()
+        viewModel.resumeRecentViewing()
+        advanceUntilIdle()
+
+        assertEquals(23_000L, viewModel.playback.value.initialPositionMs)
+        assertTrue(firstToken != viewModel.playback.value.playbackToken)
+        viewModel.recordPlaybackPosition(firstToken, 0L)
+        assertEquals(23_000L, repository.episodePosition(title, source, episode))
+    }
+
     @Test
     fun `player can select any source and switch back while keeping the matching episode`() = runTest {
         val title = VideoTitle("drama", "Drama", "https://video.example/drama")

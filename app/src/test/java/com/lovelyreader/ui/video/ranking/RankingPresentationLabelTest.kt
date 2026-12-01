@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.lovelyreader.video.ranking.rankingBayesianScore
+import com.lovelyreader.video.ranking.RankingDataSource
 
 class RankingPresentationLabelTest {
     @Test
@@ -103,5 +104,13 @@ class RankingPresentationLabelTest {
             rankingDisplaySummary("真实简介仍保留")
         )
         assertEquals(null, rankingDisplaySummary("公开资料概览：《空条目》；当前快照未收录剧情正文。"))
+    }
+
+    @Test
+    fun ranking_snapshot_meta_exposes_source_without_claiming_freshness() {
+        assertEquals("在线数据", rankingDataSourceLabel(RankingDataSource.NETWORK))
+        assertEquals("在线缓存", rankingDataSourceLabel(RankingDataSource.CACHE_FRESH))
+        assertEquals("离线缓存", rankingDataSourceLabel(RankingDataSource.CACHE_STALE))
+        assertEquals("内置快照", rankingDataSourceLabel(RankingDataSource.BUNDLED))
     }
 }

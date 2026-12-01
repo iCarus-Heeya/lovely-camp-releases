@@ -43,6 +43,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import com.lovelyreader.video.ranking.RankingDataSource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -974,6 +976,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.items(
 
 @Composable
 private fun RankingSnapshotMeta(state: RankingSnapshotUiState) {
+    val uriHandler = LocalUriHandler.current
     val colors = appColors()
     if (state.snapshot.totalCount != null || state.snapshot.freshness != RankingFreshness.FRESH) {
         SoftPanel(
@@ -986,10 +989,25 @@ private fun RankingSnapshotMeta(state: RankingSnapshotUiState) {
                 state.snapshot.totalCount?.let { total ->
                     Text("共 $total 条", color = colors.cocoa, style = MaterialTheme.typography.titleMedium)
                 }
+                Text(
+                    rankingDataSourceLabel(state.source),
+                    color = colors.cocoa,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (state.source in listOf(RankingDataSource.NETWORK, RankingDataSource.CACHE_FRESH, RankingDataSource.CACHE_STALE)) {
+                    TextButton(onClick = { runCatching { uriHandler.openUri("https://www.tvmaze.com/api") } }) {
+                        Text("TVmaze · 近期播出", color = colors.cocoa)
+                    }
+                }
                 if (state.snapshot.freshness != RankingFreshness.FRESH) {
                     Text(freshnessLabel(state.snapshot.freshness), color = colors.roseDust, style = MaterialTheme.typography.bodyMedium)
                 }
             }
+            Text(
+                "数据更新于 ${rankingDataAsOfLabel(state.snapshot.dataAsOf.epochMillis)}",
+                color = colors.softGray,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
     }
 }
