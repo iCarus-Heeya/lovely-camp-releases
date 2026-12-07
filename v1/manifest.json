@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "feedVersion": "2026-12-06.1154-tvmaze-ed752c2307aff565",
-  "generatedAt": "2026-12-06T11:54:57Z",
-  "dataAsOf": "2026-12-06T11:54:57Z",
-  "expiresAt": "2026-12-07T11:54:57Z",
-  "staleUntil": "2026-12-13T11:54:57Z",
+  "feedVersion": "2026-12-07.1327-tvmaze-a97c7a6eed5b33a2",
+  "generatedAt": "2026-12-07T13:27:08Z",
+  "dataAsOf": "2026-12-07T13:27:08Z",
+  "expiresAt": "2026-12-08T13:27:08Z",
+  "staleUntil": "2026-12-14T13:27:08Z",
   "itemPath": "items.ndjson.gz",
-  "itemBytes": 8409,
-  "itemSha256": "9a2776baa02b17be8a8d7181caac2a580a9335f8e86b476abd6ca476087f51a2",
+  "itemBytes": 8205,
+  "itemSha256": "42ef3e5227ed42058923353d4383becffbabed1c1f37ad5c7784f936eed2c038",
   "catalogIndex": {
-    "catalogVersion": "2026-12-06.1154-tvmaze",
-    "generatedAt": "2026-12-06T11:54:57Z",
+    "catalogVersion": "2026-12-07.1327-tvmaze",
+    "generatedAt": "2026-12-07T13:27:08Z",
     "methodologyVersion": "tvmaze-upcoming-rated-30-days-v1",
     "identityMapVersion": "tvmaze-id-v1",
     "sourcePolicy": "tvmaze-only",
-    "itemCount": 261,
+    "itemCount": 255,
     "metadataCoverage": {
-      "year": 261,
-      "genre": 184,
-      "total": 261,
+      "year": 255,
+      "genre": 180,
+      "total": 255,
       "poster": 0
     },
     "capabilities": {
@@ -125,10 +125,6 @@
           "label": "自然"
         },
         {
-          "id": "西部",
-          "label": "西部"
-        },
-        {
           "id": "谍战",
           "label": "谍战"
         },
@@ -195,9 +191,7 @@
         1975,
         1974,
         1972,
-        1971,
         1970,
-        1968,
         1965,
         1964,
         1963,
@@ -218,7 +212,7 @@
       "sourcePolicy": "tvmaze-only"
     },
     "itemAsset": "items.ndjson.gz",
-    "catalogFingerprint": "ed752c2307aff565",
+    "catalogFingerprint": "a97c7a6eed5b33a2",
     "sourceStatuses": [
       {
         "sourceId": "tvmaze",
