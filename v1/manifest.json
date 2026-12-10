@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "feedVersion": "2026-12-09.1644-tvmaze-759bd1a31aa483d5",
-  "generatedAt": "2026-12-09T16:44:52Z",
-  "dataAsOf": "2026-12-09T16:44:52Z",
-  "expiresAt": "2026-12-10T16:44:52Z",
-  "staleUntil": "2026-12-16T16:44:52Z",
+  "feedVersion": "2026-12-10.1811-tvmaze-9bb182b2cf335ed1",
+  "generatedAt": "2026-12-10T18:11:57Z",
+  "dataAsOf": "2026-12-10T18:11:57Z",
+  "expiresAt": "2026-12-11T18:11:57Z",
+  "staleUntil": "2026-12-17T18:11:57Z",
   "itemPath": "items.ndjson.gz",
-  "itemBytes": 8747,
-  "itemSha256": "1daeec325f4a1b5642dacc306b1097618b68c80cb70d657b5422ae46672680d9",
+  "itemBytes": 8657,
+  "itemSha256": "01437834c9ed237b7aba9b6092c090d8310a7de05613f51c48f90a87f404c365",
   "catalogIndex": {
-    "catalogVersion": "2026-12-09.1644-tvmaze",
-    "generatedAt": "2026-12-09T16:44:52Z",
+    "catalogVersion": "2026-12-10.1811-tvmaze",
+    "generatedAt": "2026-12-10T18:11:57Z",
     "methodologyVersion": "tvmaze-upcoming-rated-30-days-v1",
     "identityMapVersion": "tvmaze-id-v1",
     "sourcePolicy": "tvmaze-only",
-    "itemCount": 272,
+    "itemCount": 270,
     "metadataCoverage": {
-      "year": 272,
-      "genre": 191,
-      "total": 272,
+      "year": 270,
+      "genre": 190,
+      "total": 270,
       "poster": 0
     },
     "capabilities": {
@@ -95,10 +95,6 @@
         {
           "id": "惊悚",
           "label": "惊悚"
-        },
-        {
-          "id": "成人",
-          "label": "成人"
         },
         {
           "id": "旅行",
@@ -202,7 +198,8 @@
         1953,
         1952,
         1948,
-        1947
+        1947,
+        1944
       ],
       "languages": []
     },
@@ -214,7 +211,7 @@
       "sourcePolicy": "tvmaze-only"
     },
     "itemAsset": "items.ndjson.gz",
-    "catalogFingerprint": "759bd1a31aa483d5",
+    "catalogFingerprint": "9bb182b2cf335ed1",
     "sourceStatuses": [
       {
         "sourceId": "tvmaze",
