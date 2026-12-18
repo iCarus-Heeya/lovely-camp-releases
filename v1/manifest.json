@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "feedVersion": "2026-12-17.0950-tvmaze-879cd12f4b75cc25",
-  "generatedAt": "2026-12-17T09:50:43Z",
-  "dataAsOf": "2026-12-17T09:50:43Z",
-  "expiresAt": "2026-12-18T09:50:43Z",
-  "staleUntil": "2026-12-24T09:50:43Z",
+  "feedVersion": "2026-12-18.0937-tvmaze-d8adeeac11c38680",
+  "generatedAt": "2026-12-18T09:37:10Z",
+  "dataAsOf": "2026-12-18T09:37:10Z",
+  "expiresAt": "2026-12-19T09:37:10Z",
+  "staleUntil": "2026-12-25T09:37:10Z",
   "itemPath": "items.ndjson.gz",
-  "itemBytes": 8280,
-  "itemSha256": "ac5eb08fa5e185cd9fec0f2851db66c6525b57048555c8d7ba9cdb78ed387760",
+  "itemBytes": 8089,
+  "itemSha256": "d5cab61845173852ca892513f7a7f141ece11c4182b1a99e927620c54d817b3e",
   "catalogIndex": {
-    "catalogVersion": "2026-12-17.0950-tvmaze",
-    "generatedAt": "2026-12-17T09:50:43Z",
+    "catalogVersion": "2026-12-18.0937-tvmaze",
+    "generatedAt": "2026-12-18T09:37:10Z",
     "methodologyVersion": "tvmaze-upcoming-rated-30-days-v1",
     "identityMapVersion": "tvmaze-id-v1",
     "sourcePolicy": "tvmaze-only",
-    "itemCount": 259,
+    "itemCount": 253,
     "metadataCoverage": {
-      "year": 259,
-      "genre": 182,
-      "total": 259,
+      "year": 253,
+      "genre": 180,
+      "total": 253,
       "poster": 0
     },
     "capabilities": {
@@ -125,6 +125,10 @@
           "label": "自然"
         },
         {
+          "id": "西部",
+          "label": "西部"
+        },
+        {
           "id": "谍战",
           "label": "谍战"
         },
@@ -212,7 +216,7 @@
       "sourcePolicy": "tvmaze-only"
     },
     "itemAsset": "items.ndjson.gz",
-    "catalogFingerprint": "879cd12f4b75cc25",
+    "catalogFingerprint": "d8adeeac11c38680",
     "sourceStatuses": [
       {
         "sourceId": "tvmaze",
