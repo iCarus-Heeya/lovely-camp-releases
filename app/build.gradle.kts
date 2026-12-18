@@ -111,11 +111,9 @@ val compressSplashImages by tasks.registering(Exec::class) {
     val compressionScript = rootProject.rootDir.parentFile.resolve("scripts/compress_splash_images.py")
     val outputDir = file("src/main/assets/splash")
 
-    // The source repository already contains the normalized splash assets. The
-    // original素材目录/script live one level above the local workspace and are
-    // intentionally not part of a clean Git checkout (for example CI).
-    // Treat them as optional local inputs so Gradle validation does not fail
-    // before the task's onlyIf predicate can skip compression.
+    // The original pictures and compressor are optional workstation inputs.
+    // CI restores the encrypted bundle before this task and verifies the
+    // resulting signed APK before publishing it.
     inputs.dir(inputDir).optional()
     outputs.dir(outputDir)
 

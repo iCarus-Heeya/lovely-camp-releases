@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,6 +23,14 @@ jobs:
           java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test startup image handling
+        run: python3 -m unittest discover -s scripts -p 'test_splash_assets.py' -v
+
+      - name: Restore verified startup images
+        env:
+          CAMP_SPLASH_BUNDLE_KEY_V1: ${{ secrets.CAMP_SPLASH_BUNDLE_KEY_V1 }}
+        run: python3 scripts/splash_assets.py restore
 
       - name: Restore signing material for this build only
         shell: bash
@@ -47,6 +56,7 @@ jobs:
           EOF
 
       - name: Validate release tag matches the Android version
+        if: github.event_name == 'push'
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -69,9 +79,22 @@ jobs:
           BADGING=$($AAPT2 dump badging "$APK")
           echo "$BADGING" | grep -F "package: name='com.lovelyreader' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'"
           "$APKSIGNER" verify --verbose "$APK" | grep -F 'Verified using v2 scheme (APK Signature Scheme v2): true'
-          test "$GITHUB_REF_NAME" = "v${VERSION_NAME}+${VERSION_CODE}"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            test "$GITHUB_REF_NAME" = "v${VERSION_NAME}+${VERSION_CODE}"
+          fi
+
+      - name: Verify startup images in the signed APK
+        run: python3 scripts/splash_assets.py verify-apk --apk app/build/outputs/apk/release/app-release.apk --report splash-verification.json
+
+      - name: Save startup image verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: splash-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: splash-verification.json
+          retention-days: 30
 
       - name: Prepare named asset and notes
+        if: github.event_name == 'push'
         shell: bash
         run: |
           VERSION_NAME=$(grep -m1 'versionName = ' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
@@ -105,6 +128,7 @@ jobs:
           PY
 
       - name: Create GitHub Release and upload APK
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
@@ -115,6 +139,7 @@ jobs:
           fail_on_unmatched_files: true
 
       - name: Verify published release asset and digest
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
