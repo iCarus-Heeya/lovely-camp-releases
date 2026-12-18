@@ -1,10 +1,16 @@
 # Project Memory
 
+## 2026-12-18 — 云端启动图构建修复
+
+- [构建设计和维护说明](docs/splash-assets.md)。源码提交 7f1741ecb0a0d8a494c00af8c23226d8a1f9cb98 使用加密素材包和逐图清单，原始图片目录继续忽略，密钥存于本机凭据管理器和 GitHub Actions Secret。
+- [云端手动验证 50328904597](https://github.com/iCarus-Heeya/lovely-camp-releases/actions/runs/50328904597)成功。恢复、6 项异常测试、Android 测试、签名构建和 APK 中 10 张图片校验通过；发布步骤跳过，0.10.1 Latest 未变化。[证据](../artifacts/candidates/20261218-splash-ci/cloud-workflow.json)。
+- 以后更换启动图时，需要同步重建并提交加密素材包和清单。密钥缺失、素材损坏或 APK 缺图会使发布流程失败，不会静默发布缺图版本。
+
 ## 2026-12-18 — v0.10.1+134 云端正式发布
 
 - [云端发布](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.10.1%2B134) 为 Latest。[发布记录](docs/releases/v0.10.1.md)记录源码提交、标签、下载地址、摘要和限制。[完整核验](../artifacts/candidates/20261218-discovery-v0.10.1/public-release-verification.json)。
 - 0.9.45+132 隔离包直接升级至 134 保留书架、书签、阅读位置和追剧进度。0.9.45 实际读取 Latest 并弹出更新。公网完整 APK 的摘要与本机已验收正式包一致，签名沿用原证书。
-- 云端 Actions 成功，但自动构建未包含源码仓库外的 10 张启动图片。最终公开资产换成同一源码对应的本地签名包。后续云端构建需处理这些可选图片的来源。其他实体机、外站及投屏限制沿用本地记录。
+- 云端 Actions 成功，但自动构建未包含源码仓库外的 10 张启动图片。最终公开资产换成同一源码对应的本地签名包。该问题当时尚未处理，现已修复，详见上方构建记录。其他实体机、外站及投屏限制沿用本地记录。
 
 ## 2026-12-18 — v0.10.1+134 本地升级包
 - [交接与摘要](docs/releases/v0.10.1.md) · [回归证据和限制](../docs/ui/discovery-0.10.1/verification.md) · [构建](../artifacts/candidates/20261218-discovery-v0.10.1/README.md)。正式包 com.lovelyreader 沿用原证书，本地源码工作树与根目录 APK 已更新。未提交或推送、未建标签、未修改 GitHub Release 或公开更新清单。
