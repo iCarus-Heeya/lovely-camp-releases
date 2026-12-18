@@ -23,9 +23,21 @@ class QinkanSourceTest {
         val result = source.parseListPage(html).single()
 
         assertEquals("斗罗大陆", result.title)
+        assertEquals("唐家三少", result.author)
         assertEquals("https://www.qinkan.net/book/12938.html", result.bookUrl)
         assertTrue(SourceCapability.TXT_IMPORT in result.capabilities)
         assertTrue(SourceCapability.READ_CHAPTER in result.capabilities)
+    }
+
+    @Test
+    fun listPreservesEditionAndNeverBorrowsAnotherAuthor() {
+        val rows = source.parseListPage("""
+            <em>忘语</em><a href="/book/22757.html">《凡人修仙传》(精校版)</a>
+            <em>无关内容</em></div><a href="/book/42.html">远山</a>
+        """.trimIndent())
+        assertEquals(listOf("凡人修仙传(精校版)", "远山"), rows.map { it.title })
+        assertEquals(listOf("忘语", ""), rows.map { it.author })
+        assertTrue(rows.all { it.summary.isBlank() })
     }
 
     @Test
@@ -173,6 +185,26 @@ class QinkanSourceTest {
         val result = parseHomepage("<html><form id='challenge-form'>安全验证</form></html>")
 
         assertTrue(result is CategoryBrowseResult.Failure)
+    }
+
+    @Test
+    fun readerRecommendationsExcludeAuthorSidebarAndUnscopedLinks() {
+        val html = """
+            <a href="/book/999.html">《广告》</a>
+            <h2>读者推荐电子书下载</h2>
+            <ul class="dph">
+                <li class="orgNum"><font>1</font><u><em>云岫</em><a href="/book/8.html">《长夏》</a></u></li>
+                <li><a href="https://elsewhere.example/book/9.html">《站外》</a></li>
+            </ul>
+            <h2>热门作者</h2><ul class="dph2"><li><a href="/book/22.html">《无关》</a></li></ul>
+        """.trimIndent()
+        val result=parseHomepage(html) as CategoryBrowseResult.Success
+        assertTrue(result.partialFailure)
+        assertEquals("长夏",result.items.single().title)
+        assertEquals("云岫",result.items.single().author)
+        assertEquals("https://www.qinkan.net/book/8.html",result.items.single().bookUrl)
+        assertTrue(parseHomepage(html.replace("读者推荐电子书下载","热门作者")) is CategoryBrowseResult.Failure)
+        assertTrue(parseHomepage(html.replace("dph","dph2")) is CategoryBrowseResult.Failure)
     }
 
     @Test

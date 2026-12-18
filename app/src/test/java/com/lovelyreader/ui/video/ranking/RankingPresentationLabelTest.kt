@@ -79,8 +79,18 @@ class RankingPresentationLabelTest {
     }
 
     @Test
-    fun ranking_opens_with_region_and_year_filters_discoverable() {
-        assertEquals(true, rankingFiltersExpandedByDefault)
+    fun ranking_opens_on_content_with_optional_filters_closed() {
+        assertEquals(false, rankingFiltersExpandedByDefault)
+    }
+
+    @Test
+    fun clearing_facets_keeps_board_and_media_and_resets_paging() {
+        val request = com.lovelyreader.video.ranking.RankingRequest(
+            "source-imdb", "year", com.lovelyreader.video.ranking.RankingMediaType.MOVIE,
+            "CN", 2026, "Drama", "zh", cursor = "page-2")
+        assertEquals(request.copy(period=null,region=null,year=null,genre=null,language=null,cursor=null),
+            request.withoutFacets())
+        assertEquals("page-2",request.cursor)
     }
 
     @Test

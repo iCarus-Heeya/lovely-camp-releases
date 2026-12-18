@@ -12,6 +12,8 @@ import com.lovelyreader.source.NormalizedBookIdentity
 import com.lovelyreader.source.normalizedAuthorKey
 import com.lovelyreader.source.normalizedTitleKey
 
+internal const val LOCAL_TXT = "camp-local-txt"
+
 const val defaultReaderFontSize = 20
 
 class LibraryRepository {
@@ -64,6 +66,11 @@ class LibraryRepository {
             lastReadIndex = lastReadIndex.coerceAtLeast(0),
             lastReadOffset = lastReadOffset.coerceAtLeast(0)
         )
+    }
+
+    fun rebindChapter(id: String, url: String) {
+        val p = progressFor(id)
+        updateProgress(id, url, p?.percent ?: 0, p?.lastReadIndex ?: 0, p?.lastReadOffset ?: 0)
     }
 
     fun progressFor(bookId: String): ReadingProgress? = progress[bookId]
@@ -139,6 +146,8 @@ class LibraryRepository {
         bookmarks += bookmark
     }
 
+    fun removeBookmark(mark: Bookmark) { bookmarks.remove(mark) }
+
     fun bookmarksFor(bookId: String): List<Bookmark> = bookmarks.filter { it.bookId == bookId }
 
     fun saveHusbandNote(message: String) {
@@ -212,7 +221,10 @@ class LibraryRepository {
         }
         snapshot.offlineChapters
             .filter { it.bookId in restoredBookIds }
-            .filter { SourceContentGuard.isReadableNovelText(it.content) }
+            .filter { chapter ->
+                if (books[chapter.bookId]?.sourceIds?.contains(LOCAL_TXT) == true) chapter.content.isNotBlank()
+                else SourceContentGuard.isReadableNovelText(chapter.content)
+            }
             .forEach { offlineChapters[it.bookId] = it }
         snapshot.partialChapters
             .filter { it.bookId in restoredBookIds }

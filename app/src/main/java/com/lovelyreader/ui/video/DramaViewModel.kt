@@ -327,6 +327,7 @@ class DramaViewModel(
 
     private fun search(query: String, recordHistory: Boolean) {
         _searchQuery.value = query
+        pendingSearchQuery = null
         searchJob?.cancel()
         val request = ++searchRequest
         val root = rootStatus.value.root
@@ -556,7 +557,7 @@ class DramaViewModel(
                         _sourceEpisodes.value = matchingEpisodes
                         _selectedTitle.value = _selectedTitle.value.copy(
                             isLoading = false,
-                            message = if (matchingEpisodes.isEmpty()) "该播放源暂未提供选集" else "请选择一集或多集",
+                            message = if (matchingEpisodes.isEmpty()) "该播放源暂未提供选集" else "",
                             error = null,
                             canRetry = false
                         )

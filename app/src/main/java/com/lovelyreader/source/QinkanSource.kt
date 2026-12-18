@@ -35,19 +35,12 @@ class QinkanSource(
     private val searchablePaths = listOf("/", "/npyq/", "/xdds/")
     private val downloadHosts = setOf("d3.qinkan.net")
 
-    override suspend fun search(query: String): List<SearchResult> {
-        if (query.isBlank()) return emptyList()
-        val normalized = normalize(query)
-        return searchablePaths
-            .flatMap { path ->
-                runCatching { parseListPage(http.get("$baseUrl$path", safety)) }.getOrDefault(emptyList())
-            }
-            .filter { result ->
-                normalize(result.title).contains(normalized) ||
-                    normalize(result.author).contains(normalized) ||
-                    normalized.contains(normalize(result.title))
-            }
-            .distinctBy { it.bookUrl }
+    override suspend fun search(query: String): List<SearchResult> = searchWithProgress(query) {}
+
+    override suspend fun searchWithProgress(
+        query: String, onMatches: (List<SearchResult>) -> Unit
+    ): List<SearchResult> = searchIndexPages(query, searchablePaths, onMatches) { path ->
+        parseListPage(http.get("$baseUrl$path", safety))
     }
 
     override suspend fun getBookDetail(bookUrl: String): BookDetail? {
@@ -181,7 +174,7 @@ class QinkanSource(
         return CategoryBrowseResult.Success(items, hasMore, partialFailure = items.size < rawItems.size)
     }
 
-    /** Parses only the homepage's real listBox, preserving explicit failure states. */
+    /** Accept only verified homepage sections. Other book links include ads and unrelated rankings. */
     fun parseHomepagePage(html: String): CategoryBrowseResult {
         if (looksLikeDiscoveryVerificationPage(html)) {
             return CategoryBrowseResult.Failure("首页返回验证页面")
@@ -190,12 +183,25 @@ class QinkanSource(
             return CategoryBrowseResult.Success(emptyList(), hasMore = false)
         }
         val listBox = extractListBoxBody(html)
-            ?: return CategoryBrowseResult.Failure("首页精选列表结构已变化")
-        val listHtml = Regex("<ul[^>]*>([\\s\\S]*?)</ul>", RegexOption.IGNORE_CASE)
-            .find(listBox)?.groupValues?.get(1)
-            ?: return CategoryBrowseResult.Failure("首页精选列表结构已变化")
+        val listHtml = if (listBox != null) {
+            Regex("<ul[^>]*>([\\s\\S]*?)</ul>", RegexOption.IGNORE_CASE)
+                .find(listBox)?.groupValues?.get(1)
+        } else {
+            // Desktop homepage, December 2026. The adjacent dph2 lists authors.
+            Regex(
+                """<h2\b[^>]*>\s*读者推荐电子书下载\s*</h2>\s*<ul\b[^>]*\bclass=["']dph["'][^>]*>([\s\S]*?)</ul>""",
+                RegexOption.IGNORE_CASE
+            ).find(html)?.groupValues?.get(1)
+        } ?: return CategoryBrowseResult.Failure("首页精选列表结构已变化")
         val rawItems = HtmlTools.allMatches(listHtml, "<li[^>]*>([\\s\\S]*?)</li>")
-        val items = rawItems.mapNotNull { match -> parseCategoryListItem(match.value) }
+        val items = rawItems.mapNotNull { match ->
+            val item = parseCategoryListItem(match.value) ?: return@mapNotNull null
+            if (listBox != null) item else {
+                val author = HtmlTools.firstMatch(match.value, """<em\b[^>]*>([^<]+)</em>\s*<a\b""")
+                    ?.let(HtmlTools::stripTags).orEmpty()
+                item.copy(author = author)
+            }
+        }
         if (rawItems.isNotEmpty() && items.isEmpty()) {
             return CategoryBrowseResult.Failure("首页精选条目结构已变化")
         }
@@ -254,16 +260,22 @@ class QinkanSource(
     }
 
     fun parseListPage(html: String): List<SearchResult> {
-        val links = HtmlTools.allMatches(html, "<a[^>]+href=\"(/book/\\d+\\.html)\"[^>]*>([\\s\\S]*?)</a>")
+        // Only associate the immediately preceding author with a book link.
+        // Some editions append a suffix outside the title brackets.
+        val links = HtmlTools.allMatches(html,
+            """(?:<em\b[^>]*>([^<]*)</em>\s*)?<a[^>]+href="(/book/\d+\.html)"[^>]*>([\s\S]*?)</a>""")
         return links.mapNotNull { match ->
-            val title = HtmlTools.stripTags(match.groupValues[2]).trim('《', '》').takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
+            val label = HtmlTools.stripTags(match.groupValues[3]).trim()
+            val title = if (label.startsWith("《") && '》' in label) {
+                label.drop(1).replaceFirst("》", "").trim()
+            } else label
+            if (title.isBlank()) return@mapNotNull null
             SearchResult(
                 sourceId = sourceId,
                 title = title,
-                author = "",
-                bookUrl = HtmlTools.absoluteUrl(baseUrl, match.groupValues[1]),
-                summary = "勤看小说站内列表结果，可进入详情页下载TXT/EPUB等格式。",
+                author = HtmlTools.stripTags(match.groupValues[1]).trim(),
+                bookUrl = HtmlTools.absoluteUrl(baseUrl, match.groupValues[2]),
+                summary = "",
                 capabilities = capabilities
             )
         }.filter { safety.isAllowed(it.bookUrl) }.distinctBy { it.bookUrl }
@@ -345,5 +357,4 @@ class QinkanSource(
             listOf(".txt", ".epub", ".mobi", ".azw3").any { uri.path.endsWith(it, ignoreCase = true) }
     }
 
-    private fun normalize(value: String): String = value.trim().lowercase().replace(" ", "")
 }

@@ -267,7 +267,7 @@ internal class BookDownloadWorker(
             )
         )
         repository.cacheOfflineChapter(input.bookId, chapter)
-        repository.updateProgress(input.bookId, chapter.url, 0)
+        repository.rebindChapter(input.bookId, chapter.url)
         persistence.mergeDownloadSnapshot(input.bookId, repository.snapshot())
         val completedReport = DownloadProgressReport(
             percent = 100,

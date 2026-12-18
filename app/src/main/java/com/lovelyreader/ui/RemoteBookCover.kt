@@ -67,7 +67,7 @@ fun BookCoverImage(
     } else if (fixtureAsset != null) {
         FixtureBookCover(title = title, author = author, modifier = modifier)
     } else {
-        RealBookCover(title = title, author = author, modifier = modifier, showAuthor = showAuthor)
+        Foil(title, if (showAuthor) author else "", modifier = modifier)
     }
 }
 

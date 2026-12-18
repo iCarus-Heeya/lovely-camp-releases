@@ -143,6 +143,7 @@ internal object VideoLibraryJson {
         put("episodeId", episodeId)
         put("titleDetailUrl", titleDetailUrl)
         episodeLabel?.let { put("episodeLabel", it) }
+        posterUrl?.let { put("posterUrl", it) }
         put("positionMillis", positionMillis)
         put("viewedAtMillis", viewedAtMillis)
     }
@@ -160,6 +161,7 @@ internal object VideoLibraryJson {
             episodeId = episodeId,
             titleDetailUrl = optString("titleDetailUrl").trim(),
             episodeLabel = optString("episodeLabel").trim().takeIf(String::isNotEmpty),
+            posterUrl = optString("posterUrl").takeIf(String::isNotBlank),
             positionMillis = optLong("positionMillis").coerceAtLeast(0L),
             viewedAtMillis = optLong("viewedAtMillis").coerceAtLeast(0L)
         )

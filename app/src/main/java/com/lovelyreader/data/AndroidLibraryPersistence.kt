@@ -11,7 +11,7 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
     private val preferences = context.getSharedPreferences("lovely_reader_library", Context.MODE_PRIVATE)
     private val codec = LibrarySnapshotCodec()
     private val contentPersistence = ChapterContentFilePersistence(context)
-    private val persistenceMutex = Mutex()
+    private companion object { val persistenceMutex = Mutex() }
 
     override suspend fun save(snapshot: LibrarySnapshot) = persistenceMutex.withLock {
         saveInternal(snapshot)
@@ -88,8 +88,7 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
             val downloadedBook = downloadSnapshot.books.firstOrNull { it.id == bookId }
             val merged = latest.copy(
                 books = latest.books.filterNot { it.id == bookId } + listOfNotNull(downloadedBook),
-                progress = latest.progress.filterNot { it.bookId == bookId } +
-                    downloadSnapshot.progress.filter { it.bookId == bookId },
+                progress = mergedDownloadPosition(bookId, latest.progress, downloadSnapshot.progress),
                 offlineChapters = latest.offlineChapters.filterNot { it.bookId == bookId } +
                     downloadSnapshot.offlineChapters.filter { it.bookId == bookId },
                 partialChapters = latest.partialChapters.filterNot { it.bookId == bookId } +
@@ -98,4 +97,14 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
             saveInternal(merged)
         }
     }
+}
+
+internal fun mergedDownloadPosition(
+    bookId: String,
+    latest: List<com.lovelyreader.domain.ReadingProgress>,
+    download: List<com.lovelyreader.domain.ReadingProgress>
+): List<com.lovelyreader.domain.ReadingProgress> {
+    val replacement = download.firstOrNull { it.bookId == bookId } ?: return latest
+    if (latest.none { it.bookId == bookId }) return latest + replacement
+    return latest.map { if (it.bookId == bookId) it.copy(chapterUrl = replacement.chapterUrl) else it }
 }

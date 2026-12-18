@@ -61,7 +61,7 @@ fun DramaPoster(
             modifier = modifier
         )
     } else {
-        DramaPosterFallback(title = title, modifier = modifier)
+        com.lovelyreader.ui.Foil(title, poster = true, modifier = modifier)
     }
 }
 

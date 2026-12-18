@@ -1,6 +1,5 @@
 package com.lovelyreader.ui
 
-import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
@@ -25,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,7 +49,9 @@ import androidx.compose.foundation.layout.width
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lovelyreader.data.AndroidLibraryPersistence
 import com.lovelyreader.data.LibraryRepository
-import com.lovelyreader.audiobook.AudiobookViewModel
+import com.lovelyreader.ui.video.DramaPage
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.layout.safeDrawingPadding
 import com.lovelyreader.domain.Book
 import com.lovelyreader.sync.ReadingLogSync
 import com.lovelyreader.domain.BookDetail
@@ -103,7 +105,6 @@ sealed class Screen {
     data object Settings : Screen()
 }
 
-private enum class AppExperience { Reader, Drama }
 
 @Composable
 fun LovelyReaderApp(
@@ -113,15 +114,13 @@ fun LovelyReaderApp(
     val context = LocalContext.current
     val appContext = context.applicationContext
     val isDebugBuild = appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-    val repository = LibraryRepository()
-    val persistence = AndroidLibraryPersistence(context.applicationContext)
-    val sync = ReadingLogSync(context.applicationContext)
+    val starPrefs = remember(appContext) { StarPreferences(appContext) }
+    val repository = remember { LibraryRepository() }
+    val persistence = remember(appContext) { AndroidLibraryPersistence(appContext) }
+    val sync = remember(appContext) { ReadingLogSync(appContext) }
     val bookDownloadScheduler = remember(appContext) { AndroidBookDownloadScheduler(appContext) }
     val viewModel: LibraryViewModel = viewModel {
         LibraryViewModel(repository, persistence, sync, bookDownloadScheduler)
-    }
-    val audiobookViewModel: AudiobookViewModel = viewModel {
-        AudiobookViewModel(appContext, repository)
     }
     val videoScope = rememberCoroutineScope()
     val videoPageFetcher = remember(appContext) {
@@ -198,25 +197,10 @@ fun LovelyReaderApp(
             }.onFailure { backupMessage = "备份恢复失败：${it.message.orEmpty()}" }
         }
     }
-    val importAudiobookLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            appContext.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        }
-        audiobookViewModel.importTxt(uri)
-    }
-    var experience by rememberSaveable { mutableStateOf(AppExperience.Reader) }
-    val prototypeEnabled = highFidelityInteractivePrototypeEnabled(isDebugBuild)
-    var showPrototype by rememberSaveable { mutableStateOf(false) }
-
+    var tab by rememberSaveable { mutableStateOf(StarTab.Camp) }
+    var dramaEntry by remember { mutableStateOf<DramaPage?>(null) }
+    var requestedMark by remember { mutableStateOf<StarMark?>(null) }
     val screen by viewModel.screen.collectAsState()
-    val shelfBooks by viewModel.shelfBooks.collectAsState()
-    val shelfSortMode by viewModel.shelfSortMode.collectAsState()
     val searchResults by viewModel.searchResults.collectAsState()
     val rankingResults by viewModel.rankingResults.collectAsState()
     val randomResults by viewModel.randomResults.collectAsState()
@@ -231,8 +215,6 @@ fun LovelyReaderApp(
     val readerChapter by viewModel.readerChapter.collectAsState()
     val isLoadingChapter by viewModel.isLoadingChapter.collectAsState()
     val chapterLoadAttempted by viewModel.chapterLoadAttempted.collectAsState()
-    val lastReaderBookId by viewModel.lastReaderBookId.collectAsState()
-    val downloadStatuses by viewModel.downloadStatuses.collectAsState()
     val downloadingBookIds by viewModel.downloadingBookIds.collectAsState()
     val appTheme by viewModel.appTheme.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
@@ -277,65 +259,27 @@ fun LovelyReaderApp(
         }
     }
 
-    val mainBottomBar: @Composable (MainTab) -> Unit = { selected ->
-        MainBottomBar(
-            selected = selected,
-            onShelf = { viewModel.openShelf() },
-            onSearch = { viewModel.openSearch() },
-            onReader = { viewModel.openReader() },
-            onAudio = { viewModel.openAudioBooks() },
-            onNotes = { viewModel.openNotes() }
-        )
-    }
-    val renderExperienceSwitch: @Composable () -> Unit = {
-        AppExperienceSwitch(
-            selected = experience,
-            onSelected = { experience = it },
-            compact = true,
-            compactWidth = highFidelityPhoneMetrics().shelfExperienceSwitchWidthDp.dp,
-            compactHeight = 30.dp
-        )
-    }
-    val renderInlineExperienceSwitch: @Composable () -> Unit = {
-        AppExperienceSwitch(
-            selected = experience,
-            onSelected = { experience = it },
-            compact = true,
-            compactWidth = highFidelityPhoneMetrics().inlineExperienceSwitchWidthDp.dp,
-            compactHeight = 30.dp
-        )
-    }
-    val renderDetailToggle: @Composable () -> Unit = {
-        AppExperienceSwitch(
-            selected = experience,
-            onSelected = { experience = it },
-            compact = true,
-            compactWidth = highFidelityDetailChrome().switchWidthDp.dp,
-            compactHeight = 24.dp,
-            showLabels = false
-        )
-    }
-    val renderDramaHomeExperienceSwitch: @Composable () -> Unit = {
-        AppExperienceSwitch(
-            selected = experience,
-            onSelected = { experience = it },
-            compact = true,
-            compactWidth = highFidelityPhoneMetrics().dramaHomeExperienceSwitchWidthDp.dp,
-            compactHeight = 30.dp
-        )
-    }
-    val renderDramaDetailExperienceSwitch: @Composable () -> Unit = {
-        AppExperienceSwitch(
-            selected = experience,
-            onSelected = { experience = it },
-            compact = true,
-            compactWidth = highFidelityPhoneMetrics().dramaDetailExperienceSwitchWidthDp.dp,
-            compactHeight = 30.dp,
-            singleLabel = "追剧"
-        )
+    val readBook: (Book, StarMark?) -> Unit = { book, mark ->
+        when {
+            book.id in downloadingBookIds -> context.tip("还在下载，请稍等")
+            viewModel.isBookReady(book.id) -> {
+                starPrefs.rememberBook(book.id)
+                requestedMark = mark
+                viewModel.navigateToReader(book.id)
+            }
+            LOCAL_TXT in book.sourceIds -> context.tip("本机正文暂时不可用，请重新导入原文件")
+            else -> {
+                tab = StarTab.Shelf
+                viewModel.retryDownload(book)
+            }
+        }
     }
     val browseScreen: @Composable () -> Unit = {
         SearchScreen(
+            shelf = viewModel.shelfBooks.collectAsState().value,
+            onBook = { readBook(it, null) },
+            onClearHistory = viewModel::clearBookSearchHistory,
+            inFront = screen == Screen.Search,
             results = searchResults,
             rankingResults = rankingResults,
             randomResults = randomResults,
@@ -359,7 +303,7 @@ fun LovelyReaderApp(
             onCancelDiscoveryLoads = { viewModel.cancelDiscoveryLoads() },
             onOpenResult = { result -> viewModel.navigateToDetail(result) },
             onAddResultToShelf = { result -> viewModel.startDownloadToShelf(result) },
-            experienceSwitch = renderInlineExperienceSwitch,
+            experienceSwitch = {},
             bottomBar = {}
         )
     }
@@ -369,9 +313,7 @@ fun LovelyReaderApp(
         onSplashReady = onSplashReady
     ) {
         LovelyReaderTheme(theme = appTheme) {
-        if (showPrototype && prototypeEnabled) {
-            HighFidelityInteractivePrototypeScreen(onClose = { showPrototype = false })
-        } else {
+        CompositionLocalProvider(LocalStars provides starPrefs) {
         updateAvailable?.takeIf { showUpdatePrompt }?.let { manifest ->
             AlertDialog(
                 onDismissRequest = { showUpdatePrompt = false },
@@ -427,7 +369,7 @@ fun LovelyReaderApp(
         }
         Column(modifier = Modifier.fillMaxSize().background(appColors().cream)) {
         BackHandler(
-            enabled = experience == AppExperience.Reader &&
+            enabled = dramaEntry == null &&
                 screen !is Screen.Reader &&
                 (readerBackDestination(screen) != null || shouldConsumeRootSystemBack(screen))
         ) {
@@ -437,8 +379,12 @@ fun LovelyReaderApp(
             modifier = if (shouldShowSharedAppChrome(screen)) Modifier.fillMaxWidth().weight(1f)
             else Modifier.fillMaxSize()
         ) {
-        if (experience == AppExperience.Drama) {
+        if (dramaEntry != null) {
+            StarBars(true, Cinema)
+            StarTheaterColors {
             DramaScreen(
+                startPage = requireNotNull(dramaEntry),
+                modifier = Modifier.safeDrawingPadding(),
                 viewModel = dramaViewModel,
                 rankingViewModel = rankingViewModel,
                 onRankingSearch = { intent: RankingSearchIntent ->
@@ -448,50 +394,17 @@ fun LovelyReaderApp(
                     dramaViewModel.search(intent.displayTitle)
                 },
                 diagnosticsProvider = videoPageFetcher::diagnostics,
-                experienceSwitch = renderDramaHomeExperienceSwitch,
-                detailExperienceSwitch = renderDramaDetailExperienceSwitch,
-                onHomeBack = {
-                    experience = AppExperience.Reader
-                    viewModel.openShelf()
-                }
+                onHomeBack = { dramaEntry = null }
             )
+            }
         } else {
         // Keep this exact call-site for Search and Detail; branch-local calls recreate it.
         if (shouldComposeBrowseSurface(screen)) browseScreen()
         when (val current = screen) {
-        Screen.Shelf -> BookshelfScreen(
-            books = remember(shelfBooks, shelfSortMode) { viewModel.sortBooks(shelfBooks, shelfSortMode) },
-            progressFor = { viewModel.progressFor(it) },
-            downloadStatuses = downloadStatuses,
-            sortMode = shelfSortMode,
-            onSortModeChanged = { viewModel.setShelfSortMode(it) },
-            onSearch = { viewModel.openSearch() },
-            lastReaderBookId = lastReaderBookId,
-            onOpenBook = { book ->
-                when {
-                    viewModel.isBookReady(book.id) -> viewModel.navigateToReader(book.id)
-                    book.id in downloadingBookIds -> { /* 已在下载中，避免重复触发 */ }
-                    else -> viewModel.retryDownload(book)
-                }
-            },
-            onDeleteBook = { book -> viewModel.deleteBook(book.id) },
-            onSettings = { viewModel.openNotes() },
-            onPrototype = if (prototypeEnabled) {
-                { showPrototype = true }
-            } else null,
-            experienceSwitch = renderExperienceSwitch,
-            bottomBar = { mainBottomBar(MainTab.Shelf) }
-        )
-
-        Screen.AudioBooks -> AudiobookScreen(
-            viewModel = audiobookViewModel,
-            onBack = { viewModel.openShelf() },
-            onImportTxt = {
-                importAudiobookLauncher.launch(arrayOf("text/plain", "application/octet-stream"))
-            },
-            downloadedNovelBooks = shelfBooks.filter { viewModel.isBookReady(it.id) },
-            onImportDownloadedBook = audiobookViewModel::importDownloadedNovel,
-            bottomBar = { mainBottomBar(MainTab.Audio) }
+        Screen.Shelf, Screen.AudioBooks -> StarHub(
+            tab = tab, select = { tab = it },
+            library = viewModel, dramas = dramaViewModel,
+            onDrama = { dramaEntry = it }, onRead = readBook
         )
 
         Screen.Search -> Unit
@@ -500,16 +413,13 @@ fun LovelyReaderApp(
             BookDetailScreenWrapper(
             result = current.result,
             detail = selectedDetail,
-            onBack = { viewModel.openSearch() },
+            onBack = viewModel::navigateBack,
             onAuthorClick = { author -> viewModel.openSearchFor(author) },
             onAddToShelf = {
                 viewModel.startDownloadToShelf(current.result, selectedDetail?.book)
             },
             loadDetail = { viewModel.loadDetail(current.result) },
-            // The v3 detail concept keeps the experience toggle compact in
-            // the top chrome; the full-width switch is reserved for shelf and
-            // drama home where it is the primary page control.
-            experienceSwitch = renderDetailToggle,
+            experienceSwitch = {},
             bottomBar = {}
             )
         }
@@ -519,6 +429,10 @@ fun LovelyReaderApp(
             val initialLineSpacing = viewModel.readerLineSpacing()
             val (initialIndex, initialOffset) = viewModel.lastReadPositionFor(current.bookId)
             ReaderScreen(
+                requestedMark = requestedMark,
+                existingMarks = viewModel.marks(current.bookId),
+                onSaveMark = { viewModel.saveMark(current.bookId,it) },
+                onRemoveMark = viewModel::removeMark,
                 book = viewModel.bookById(current.bookId) ?: emptyBook(),
                 chapterContent = readerChapter,
                 isLoadingChapter = isLoadingChapter,
@@ -543,7 +457,7 @@ fun LovelyReaderApp(
         Screen.Settings -> SettingsScreen(
             notes = viewModel.notes(),
             onBack = { viewModel.openShelf() },
-            bottomBar = { mainBottomBar(MainTab.Notes) },
+            bottomBar = { StarBar(tab) { tab = it; viewModel.openShelf() } },
             currentTheme = appTheme,
             onThemeChanged = { viewModel.setAppTheme(it) },
             updateMessage = updateMessage,
@@ -589,100 +503,6 @@ fun LovelyReaderApp(
         }
         }
         }
-        }
-    }
-}
-
-@Composable
-private fun AppExperienceSwitch(
-    selected: AppExperience,
-    onSelected: (AppExperience) -> Unit,
-    compact: Boolean = false,
-    compactWidth: Dp = 220.dp,
-    compactHeight: Dp = 24.dp,
-    showLabels: Boolean = true,
-    singleLabel: String? = null
-) {
-    UnifiedExperienceSwitch(
-        selected = selected,
-        onSelected = onSelected,
-        width = if (compact) compactWidth else null,
-        compact = compact,
-        compactHeight = compactHeight,
-        showLabels = showLabels,
-        singleLabel = singleLabel
-    )
-}
-
-@Composable
-private fun UnifiedExperienceSwitch(
-    selected: AppExperience,
-    onSelected: (AppExperience) -> Unit,
-    width: Dp?,
-    compact: Boolean,
-    compactHeight: Dp,
-    showLabels: Boolean,
-    singleLabel: String?
-) {
-    val height = if (compact) compactHeight else 56.dp
-    Surface(
-        modifier = (if (width != null) Modifier.width(width) else Modifier.fillMaxWidth().padding(horizontal = 24.dp))
-            .height(height)
-            .padding(vertical = if (compact) 0.dp else 4.dp),
-        shape = RoundedCornerShape(height / 2),
-        color = if (!showLabels) appColors().cocoa else appColors().warmWhite.copy(alpha = .58f),
-        border = BorderStroke(1.dp, appColors().lineColor)
-    ) {
-        if (!showLabels) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(selected) {
-                        detectTapGestures {
-                            onSelected(if (selected == AppExperience.Reader) AppExperience.Drama else AppExperience.Reader)
-                        }
-                    },
-                contentAlignment = if (selected == AppExperience.Reader) androidx.compose.ui.Alignment.CenterEnd else androidx.compose.ui.Alignment.CenterStart
-            ) {
-                Box(
-                    modifier = Modifier
-                        .padding(2.dp)
-                        .size(height - 4.dp)
-                        .background(Color.White, androidx.compose.foundation.shape.CircleShape)
-                )
-            }
-            return@Surface
-        }
-        if (singleLabel != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(appColors().roseDust, RoundedCornerShape(height / 2))
-                    .pointerInput(singleLabel) {
-                        detectTapGestures { onSelected(AppExperience.Drama) }
-                    },
-                contentAlignment = androidx.compose.ui.Alignment.Center
-            ) {
-                Text(singleLabel, color = Color.White, fontSize = if (compact) 14.sp else 17.sp)
-            }
-            return@Surface
-        }
-        Row(modifier = Modifier.fillMaxSize().padding(2.dp)) {
-            listOf(AppExperience.Reader to "小书架", AppExperience.Drama to "追剧").forEach { (value, label) ->
-                val active = selected == value
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .background(if (active) appColors().roseDust else Color.Transparent, RoundedCornerShape(height / 2))
-                        .pointerInput(value, active) {
-                            detectTapGestures(onTap = { if (!active) onSelected(value) })
-                        },
-                    contentAlignment = androidx.compose.ui.Alignment.Center
-                ) {
-                    Text(label, color = if (active) Color.White else appColors().roseDust, fontSize = if (compact) 14.sp else 17.sp)
-                }
-            }
         }
     }
 }

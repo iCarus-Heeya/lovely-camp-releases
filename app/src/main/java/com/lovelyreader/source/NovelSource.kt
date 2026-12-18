@@ -17,6 +17,8 @@ interface NovelSource {
     val capabilities: Set<SourceCapability>
 
     suspend fun search(query: String): List<SearchResult>
+    suspend fun searchWithProgress(query: String, onMatches: (List<SearchResult>) -> Unit): List<SearchResult> =
+        search(query)
     suspend fun getBookDetail(bookUrl: String): BookDetail?
     suspend fun getChapterList(bookUrl: String): List<Chapter>
     suspend fun getChapterContent(chapterUrl: String): ChapterContent?

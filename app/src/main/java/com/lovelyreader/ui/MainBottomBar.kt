@@ -70,8 +70,8 @@ fun MainBottomBar(
     onAudio: () -> Unit = {},
     onNotes: () -> Unit
 ) {
-    val tabs = listOf(MainTab.Shelf, MainTab.Search, MainTab.Reader, MainTab.Audio, MainTab.Notes)
-    val actions = listOf(onShelf, onSearch, onReader, onAudio, onNotes)
+    val tabs = listOf(MainTab.Shelf, MainTab.Search, MainTab.Reader, MainTab.Notes)
+    val actions = listOf(onShelf, onSearch, onReader, onNotes)
     val navigationLineColor = appColors().lineColor.copy(alpha = .65f)
     val navigationSurfaceColor = appColors().cream.copy(alpha = .96f)
 

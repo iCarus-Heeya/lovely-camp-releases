@@ -34,19 +34,12 @@ class QisuwangSource(
     private val listPaths = listOf("/yanqing/", "/hot/", "/recommendall/", "/new/")
     private val downloadHosts = setOf("down.qishu99.cc", "txt.qishu77.com")
 
-    override suspend fun search(query: String): List<SearchResult> {
-        if (query.isBlank()) return emptyList()
-        val normalized = normalize(query)
-        return listPaths
-            .flatMap { path ->
-                runCatching { parseListPage(http.get("$baseUrl$path", safety)) }.getOrDefault(emptyList())
-            }
-            .filter { result ->
-                normalize(result.title).contains(normalized) ||
-                    normalize(result.author).contains(normalized) ||
-                    normalized.contains(normalize(result.title))
-            }
-            .distinctBy { it.bookUrl }
+    override suspend fun search(query: String): List<SearchResult> = searchWithProgress(query) {}
+
+    override suspend fun searchWithProgress(
+        query: String, onMatches: (List<SearchResult>) -> Unit
+    ): List<SearchResult> = searchIndexPages(query, listPaths, onMatches) { path ->
+        parseListPage(http.get("$baseUrl$path", safety))
     }
 
     override suspend fun getBookDetail(bookUrl: String): BookDetail? {
@@ -309,6 +302,5 @@ class QisuwangSource(
             uri.path.endsWith(".txt", ignoreCase = true)
     }
 
-    private fun normalize(value: String): String = value.trim().lowercase().replace(" ", "")
 
 }

@@ -48,7 +48,8 @@ class VideoLibraryRepository(
             positionMillis = positionMillis.coerceAtLeast(0L),
             viewedAtMillis = viewedAtMillis.coerceAtLeast(0L),
             titleDetailUrl = title.detailUrl,
-            episodeLabel = episode.label.trim().takeIf(String::isNotEmpty)
+            episodeLabel = episode.label.trim().takeIf(String::isNotEmpty),
+            posterUrl = title.posterUrl
         )
         recentViewingItems.removeAll { recentTitleKey(it) == recentTitleKey(viewing) }
         recentViewingItems.add(0, viewing)
@@ -374,7 +375,8 @@ data class VideoRecentViewing(
     val positionMillis: Long,
     val viewedAtMillis: Long,
     val titleDetailUrl: String = "",
-    val episodeLabel: String? = null
+    val episodeLabel: String? = null,
+    val posterUrl: String? = null
 )
 
 data class VideoLibrarySnapshot(

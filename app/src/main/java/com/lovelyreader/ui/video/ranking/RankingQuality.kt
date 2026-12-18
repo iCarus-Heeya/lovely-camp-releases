@@ -113,7 +113,7 @@ internal fun rankingCardContentDescription(
 ): String = buildString {
     append(entry.rank?.let { "第 $it 名" } ?: "当前榜单")
     append("，《$preferredTitle》")
-    entry.rankingScore?.let { append("，评分 ${rankingScoreTag(it)}") }
+    entry.rankingScore?.let { append("，榜单评分 ${rankingScoreTag(it)}") }
     entry.aggregateScore?.let { append("，$aggregateScoreLabel ${rankingScoreTag(it)}/10") }
 }
 

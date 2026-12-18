@@ -16,6 +16,16 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.material.icons.outlined.Lightbulb
+import androidx.compose.material.icons.outlined.LightMode
+import com.lovelyreader.ui.Gold
+import com.lovelyreader.ui.Cinema
+import com.lovelyreader.ui.Orb
+import com.lovelyreader.ui.Word
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.mediarouter.app.MediaRouteButton
 import androidx.compose.foundation.clickable
@@ -141,8 +151,11 @@ import com.lovelyreader.video.videoDiagnosticsVersionLabel
 import com.lovelyreader.video.videoDiagnosticsClipboardText
 import com.lovelyreader.video.castMediaTarget
 import com.lovelyreader.ui.SoftPanel
-import com.lovelyreader.ui.InkWashBackground
-import com.lovelyreader.ui.HighFidelityRoseMark
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.SkipPrevious
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import com.lovelyreader.ui.Choice
 import com.lovelyreader.ui.theme.appColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -152,13 +165,12 @@ import com.lovelyreader.ui.video.ranking.RankingUiState
 import com.lovelyreader.ui.video.ranking.RankingViewModel
 
 @Composable
-fun DramaScreen(
+internal fun DramaScreen(
+    startPage: DramaPage = DramaPage.Home,
     viewModel: DramaViewModel,
     rankingViewModel: RankingViewModel? = null,
     onRankingSearch: (RankingSearchIntent) -> Unit = {},
     diagnosticsProvider: () -> List<VideoRequestDiagnostic>,
-    experienceSwitch: @Composable () -> Unit = {},
-    detailExperienceSwitch: (@Composable () -> Unit)? = null,
     onHomeBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -174,82 +186,72 @@ fun DramaScreen(
     val recentViewingHistory by viewModel.recentViewingHistory.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
     val watchlist by viewModel.watchlist.collectAsState()
-    val watchlistRefreshing by viewModel.watchlistRefreshing.collectAsState()
-    val watchlistMessage by viewModel.watchlistMessage.collectAsState()
     val rankingState = if (rankingViewModel != null) {
         val collected by rankingViewModel.state.collectAsState()
         collected
     } else {
         RankingUiState.Empty()
     }
-    var page by remember { mutableStateOf(DramaPage.Home) }
+    var page by remember { mutableStateOf(startPage) }
+    val directEntry = startPage != DramaPage.Home
+    fun goUp(destination: DramaPage) {
+        if (destination == DramaPage.Home && directEntry &&
+            (page == startPage || (page == DramaPage.Detail && startPage == DramaPage.Player))) onHomeBack()
+        else page = destination
+    }
     var detailOrigin by remember { mutableStateOf(DramaPage.Home) }
     var rankingSearchOrigin by remember { mutableStateOf(false) }
+    var visitedRankings by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     val homeListState = rememberLazyListState()
     val rankingListState = rememberLazyListState()
-    val currentExperienceSwitch: @Composable () -> Unit = if (usesDetailExperienceSwitch(page)) {
-        detailExperienceSwitch ?: experienceSwitch
-    } else {
-        experienceSwitch
-    }
-
     BackHandler(enabled = page != DramaPage.Home) {
         if (page == DramaPage.Player) viewModel.closePlayback()
-        page = dramaBackDestination(page, detailOrigin) ?: DramaPage.Home
+        goUp(dramaBackDestination(page, detailOrigin) ?: DramaPage.Home)
     }
     // Android Back must not finish the Activity while the user is at the
     // drama root. The shared experience switch is the previous surface, so
     // return there just like Search/Settings return to the bookshelf.
-    BackHandler(enabled = shouldHandleDramaHomeSystemBack(page)) {
+    fun leaveFinder() {
         val returnPage = dramaHomeBackDestination(page, rankingSearchOrigin)
         if (returnPage != null) {
             rankingSearchOrigin = false
+            viewModel.submitSearch("")
             page = returnPage
         } else {
             onHomeBack()
         }
     }
 
+    BackHandler(enabled = shouldHandleDramaHomeSystemBack(page)) { leaveFinder() }
     LaunchedEffect(page, rankingViewModel) {
-        if (page == DramaPage.Rankings && rankingViewModel != null) {
+        if (page == DramaPage.Rankings && rankingViewModel != null && !visitedRankings) {
+            visitedRankings = true
             rankingViewModel.refreshInitial()
         }
     }
 
     when (page) {
-        DramaPage.Home -> DramaHomeStyledScreen(
+        DramaPage.Home -> StarFilmFinder(
             rootStatus = rootStatus,
             query = query,
             search = search,
-            downloads = downloads,
-            recentViewingHistory = recentViewingHistory,
+            recent = recentViewingHistory.firstOrNull(),
             searchHistory = searchHistory,
-            watchlist = watchlist,
-            watchlistRefreshing = watchlistRefreshing,
-            watchlistMessage = watchlistMessage,
+            onBack = ::leaveFinder,
             onClearSearchHistory = viewModel::clearSearchHistory,
             onResumeRecent = { recent ->
                 viewModel.resumeViewing(recent)
                 page = DramaPage.Player
             },
-            onOpenWatchItem = { item ->
-                viewModel.openWatchItem(item)
-                detailOrigin = DramaPage.Home
-                rankingSearchOrigin = false
-                page = DramaPage.Detail
-            },
-            onRemoveWatchItem = viewModel::removeWatchItem,
-            onRefreshWatchlist = { viewModel.refreshWatchlist(force = true) },
             onSearch = { queryText ->
-                rankingSearchOrigin = false
+                if (queryText.isEmpty()) rankingSearchOrigin = false
                 viewModel.submitSearch(queryText)
             },
             onRetrySearch = viewModel::retrySearch,
             onOpenTitle = {
                 viewModel.openTitle(it)
-                detailOrigin = if (rankingSearchOrigin) DramaPage.Rankings else DramaPage.Home
-                rankingSearchOrigin = false
+                detailOrigin = DramaPage.Home
                 page = DramaPage.Detail
             },
             onOpenRankings = {
@@ -261,7 +263,6 @@ fun DramaScreen(
                 page = DramaPage.Downloads
             },
             onShowDiagnostics = { showDiagnostics = true },
-            experienceSwitch = currentExperienceSwitch,
             listState = homeListState,
             modifier = modifier
         )
@@ -277,7 +278,7 @@ fun DramaScreen(
             selectedSource = source,
             episodes = episodes,
             selectedEpisodeIds = selectedEpisodeIds,
-            onBack = { page = detailOrigin },
+            onBack = { goUp(detailOrigin) },
             onSelectSource = viewModel::selectSource,
             onToggleEpisode = viewModel::toggleEpisode,
             onPlayEpisode = {
@@ -285,14 +286,13 @@ fun DramaScreen(
                 page = DramaPage.Player
             },
             onEnqueueSelected = viewModel::enqueueSelectedEpisodes,
-            isWatched = detail.detail?.title?.let(viewModel::isWatchedTitle) == true,
+            isWatched = detail.detail?.title?.let { title -> watchlist.any { it.id == com.lovelyreader.video.videoWatchTitleKey(title) } } == true,
             onToggleWatch = viewModel::toggleWatchTitle,
-            experienceSwitch = currentExperienceSwitch,
             modifier = modifier
         )
         DramaPage.Rankings -> RankingScreen(
             state = rankingState,
-            onBack = { page = DramaPage.Home },
+            onBack = { goUp(DramaPage.Home) },
             onRefresh = { rankingViewModel?.retry() },
             onRequest = { request -> rankingViewModel?.refresh(request) },
             onLoadNextPage = { rankingViewModel?.loadNextPage() },
@@ -310,7 +310,7 @@ fun DramaScreen(
         )
         DramaPage.Downloads -> DownloadQueueStyledScreen(
             tasks = downloads,
-            onBack = { page = DramaPage.Home },
+            onBack = { goUp(DramaPage.Home) },
             onRefresh = viewModel::refreshDownloads,
             modifier = modifier
         )
@@ -409,385 +409,6 @@ fun DramaHomeScreen(
 }
 
 @Composable
-@kotlin.OptIn(ExperimentalLayoutApi::class)
-internal fun DramaHomeStyledScreen(
-    rootStatus: DramaRootUiState,
-    query: String,
-    search: DramaSearchUiState,
-    downloads: List<VideoDownloadTask>,
-    recentViewingHistory: List<VideoRecentViewing>,
-    searchHistory: List<String>,
-    onClearSearchHistory: () -> Unit,
-    onResumeRecent: (VideoRecentViewing) -> Unit,
-    onSearch: (String) -> Unit,
-    onRetrySearch: () -> Unit = {},
-    onOpenTitle: (VideoTitle) -> Unit,
-    onOpenDownloads: () -> Unit,
-    onOpenRankings: () -> Unit = {},
-    onShowDiagnostics: () -> Unit,
-    experienceSwitch: @Composable () -> Unit,
-    listState: LazyListState,
-    watchlist: List<VideoWatchItem> = emptyList(),
-    watchlistRefreshing: Boolean = false,
-    watchlistMessage: String = "",
-    onOpenWatchItem: (VideoWatchItem) -> Unit = { onOpenTitle(it.title) },
-    onRemoveWatchItem: (VideoWatchItem) -> Unit = {},
-    onRefreshWatchlist: () -> Unit = {},
-    modifier: Modifier = Modifier
-) {
-    val colors = appColors()
-    val metrics = com.lovelyreader.ui.highFidelityPhoneMetrics()
-    val focusManager = LocalFocusManager.current
-    var editableQuery by remember(query) { mutableStateOf(query) }
-    var searchFocused by remember { mutableStateOf(false) }
-    val submitSearch: (String) -> Unit = { value ->
-        val term = value.trim()
-        if (term.isNotEmpty() && !search.isLoading) {
-            editableQuery = term
-            focusManager.clearFocus()
-            onSearch(term)
-        }
-    }
-    InkWashBackground(modifier.fillMaxSize()) {
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize().background(Color.Transparent),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = metrics.pageHorizontalPaddingDp.dp, vertical = 0.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-            ) {
-                Spacer(Modifier.size(48.dp))
-                Box(modifier = Modifier.weight(1f), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                    experienceSwitch()
-                }
-                TextButton(
-                    onClick = onShowDiagnostics,
-                    modifier = Modifier.size(48.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
-                ) { Text("诊断", color = colors.softGray, style = MaterialTheme.typography.labelMedium) }
-            }
-        }
-        item {
-            Spacer(Modifier.height(25.dp))
-            Text("今晚想看点什么", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 24.sp), color = colors.cocoa, fontWeight = FontWeight.SemiBold)
-        }
-        item {
-            androidx.compose.material3.Surface(
-                modifier = Modifier.fillMaxWidth().height(40.dp),
-                shape = MaterialTheme.shapes.large,
-                color = colors.paper,
-                border = BorderStroke(1.dp, colors.lineColor)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("⌕", color = colors.softGray, fontSize = 20.sp)
-                    BasicTextField(
-                        value = editableQuery,
-                        onValueChange = { editableQuery = it },
-                        modifier = Modifier.weight(1f)
-                            .onFocusChanged { searchFocused = it.isFocused }
-                            .semantics { contentDescription = "搜索剧名" },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submitSearch(editableQuery) }),
-                        textStyle = androidx.compose.ui.text.TextStyle(color = colors.cocoa, fontSize = 14.sp),
-                        decorationBox = { innerTextField ->
-                            if (editableQuery.isBlank()) Text("搜一搜想看的剧", color = colors.softGray, fontSize = 14.sp)
-                            innerTextField()
-                        }
-                    )
-                    Button(
-                        onClick = { submitSearch(editableQuery) },
-                        enabled = !search.isLoading && editableQuery.isNotBlank(),
-                        modifier = Modifier.height(32.dp),
-                        shape = MaterialTheme.shapes.large,
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.roseBeige, contentColor = Color.White),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp)
-                    ) { Text("开始找剧", fontWeight = FontWeight.SemiBold, maxLines = 1) }
-                }
-            }
-        }
-        if (searchFocused && searchHistory.isNotEmpty()) {
-            item(key = "drama-recent-searches") {
-                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Text("搜索历史", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = colors.cocoa)
-                        TextButton(onClick = onClearSearchHistory) { Text("清空", color = colors.cocoa) }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        searchHistory.forEach { term ->
-                            AssistChip(
-                                onClick = { submitSearch(term) },
-                                enabled = !search.isLoading,
-                                modifier = Modifier.widthIn(max = 158.dp),
-                                label = { Text(term, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                colors = AssistChipDefaults.assistChipColors(containerColor = colors.paper, labelColor = colors.cocoa)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        item {
-            OutlinedButton(
-                onClick = onOpenRankings,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .semantics { contentDescription = "打开排行榜" },
-                shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, colors.lineColor),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text("排行榜", color = colors.cocoa, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                        Text(dramaRankingSubtitle(), color = colors.softGray, fontSize = 12.sp)
-                    }
-                    Text("›", color = colors.roseDust, fontSize = 22.sp)
-                }
-            }
-        }
-        recentViewingHistory.firstOrNull()?.let { recent ->
-            item {
-                Text("继续观看", fontSize = 18.sp, color = colors.cocoa, modifier = Modifier.padding(top = 3.dp))
-            }
-            item {
-                androidx.compose.material3.Surface(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    onClick = { onResumeRecent(recent) },
-                    shape = MaterialTheme.shapes.medium,
-                    color = colors.paper.copy(alpha = .92f),
-                    border = BorderStroke(1.dp, colors.lineColor)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text(recent.titleName, fontSize = 18.sp, color = colors.cocoa, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val stamp = recent.positionMillis.takeIf { it >= 1_000 }?.let { " · ${formatVideoTime(it)}" }.orEmpty()
-                            Text("回到 ${recentViewingEpisodeLabel(recent)}$stamp", fontSize = 14.sp, color = colors.softGray)
-                        }
-                        Box(
-                            modifier = Modifier.padding(start = 8.dp).size(28.dp),
-                            contentAlignment = androidx.compose.ui.Alignment.Center
-                        ) {
-                            androidx.compose.material3.Surface(modifier = Modifier.fillMaxSize(), shape = androidx.compose.foundation.shape.CircleShape, color = colors.roseBeige) {
-                                Box(contentAlignment = androidx.compose.ui.Alignment.Center) { Text("▶", color = Color.White, fontSize = 14.sp) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        val earlier = recentViewingHistory.drop(1).take(4)
-        if (earlier.isNotEmpty()) {
-            item(key = "drama-recent-viewings") {
-                Column(modifier = Modifier.fillMaxWidth().padding(top = 5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("最近看过", style = MaterialTheme.typography.labelMedium, color = colors.cocoa)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        maxItemsInEachRow = 2,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        earlier.forEach { recent ->
-                            androidx.compose.material3.Surface(
-                                onClick = { onResumeRecent(recent) },
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                shape = MaterialTheme.shapes.medium,
-                                color = colors.paper.copy(alpha = .9f),
-                                border = BorderStroke(1.dp, colors.lineColor)
-                            ) {
-                                Column(Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
-                                    Text(recent.titleName, style = MaterialTheme.typography.bodySmall, color = colors.cocoa, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(recentViewingEpisodeLabel(recent), style = MaterialTheme.typography.labelSmall, color = colors.softGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (watchlist.isNotEmpty()) {
-            item(key = "drama-watchlist-header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text("想看", style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp), color = colors.cocoa)
-                        Text("收藏的剧会在这里检查更新", style = MaterialTheme.typography.labelSmall, color = colors.softGray)
-                    }
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        if (watchlistRefreshing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.roseBeige
-                            )
-                            Spacer(Modifier.size(4.dp))
-                        }
-                        TextButton(
-                            onClick = onRefreshWatchlist,
-                            enabled = !watchlistRefreshing,
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)
-                        ) { Text("刷新", color = colors.roseBeige) }
-                    }
-                }
-            }
-            if (watchlistMessage.isNotBlank()) {
-                item(key = "drama-watchlist-message") {
-                    Text(
-                        watchlistMessage,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.softGray
-                    )
-                }
-            }
-            item(key = "drama-watchlist-cards") {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 4.dp)
-                ) {
-                    items(watchlist, key = { "watch-${it.id}" }) { item ->
-                        val statusColor = watchItemStatusColor(item, colors)
-                        Card(
-                            modifier = Modifier.widthIn(min = 198.dp, max = 232.dp).clickable { onOpenWatchItem(item) },
-                            shape = MaterialTheme.shapes.medium,
-                            colors = CardDefaults.cardColors(containerColor = colors.paper.copy(alpha = .92f)),
-                            border = BorderStroke(1.dp, if (item.hasUpdate) colors.roseBeige else colors.lineColor),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(9.dp),
-                                verticalAlignment = androidx.compose.ui.Alignment.Top
-                            ) {
-                                DramaPoster(
-                                    url = item.title.posterUrl,
-                                    title = item.title.name,
-                                    modifier = Modifier.size(48.dp, 68.dp).clip(MaterialTheme.shapes.small)
-                                )
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Text(
-                                        item.title.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.cocoa,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        watchItemStatusCopy(item),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = statusColor,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    TextButton(
-                                        onClick = { onRemoveWatchItem(item) },
-                                        modifier = Modifier.height(28.dp),
-                                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 0.dp, vertical = 0.dp)
-                                    ) { Text("移除", style = MaterialTheme.typography.labelSmall, color = colors.softGray) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (downloads.isNotEmpty()) {
-            item {
-            Text("下载列表", style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp), color = colors.cocoa)
-            }
-            items(downloads.take(3), key = { "preview-${it.id}" }) { task ->
-                DramaDownloadPreviewCard(task)
-            }
-        }
-        item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Text("找到的剧集", style = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp), color = colors.cocoa)
-                OutlinedButton(onClick = onOpenDownloads, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.lineColor), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp)) { Text("下载列表") }
-            }
-        }
-        dramaHomeAvailabilityMessage(rootStatus)?.let { message ->
-            item { SoftPanel { Text(message, style = MaterialTheme.typography.bodyMedium, color = colors.softGray) } }
-        }
-        if (search.message.isNotBlank()) item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (search.isLoading) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.roseBeige)
-                Text(search.message, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.softGray)
-                if (search.canRetry) {
-                    OutlinedButton(
-                        onClick = onRetrySearch,
-                        enabled = !search.isLoading,
-                        shape = MaterialTheme.shapes.large,
-                        border = BorderStroke(1.dp, colors.lineColor),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp)
-                    ) { Text("重试", color = colors.roseBeige) }
-                }
-            }
-        }
-        if (search.results.isEmpty() && !search.isLoading && search.error == null) item {
-            SoftPanel { Text("还没有结果", style = MaterialTheme.typography.titleMedium, color = colors.cocoa); Text("输入剧名试试看，喜欢的剧会在这里出现。", color = colors.softGray, style = MaterialTheme.typography.bodySmall) }
-        }
-        if (search.results.isEmpty() && !search.isLoading && search.error != null) item {
-            SoftPanel {
-                Text("暂时没有显示结果", style = MaterialTheme.typography.titleMedium, color = colors.cocoa)
-                Text("这是片源连接问题，不代表没有这部剧。点击“重试”再次连接。", color = colors.softGray, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        items(search.results, key = { it.id }) { title -> DramaTitleCard(title, onClick = { onOpenTitle(title) }) }
-    }
-    }
-}
-
-private fun watchItemStatusCopy(item: VideoWatchItem): String = when (item.status) {
-    VideoWatchStatus.Unchecked -> "等待检查更新"
-    VideoWatchStatus.Unavailable -> "暂时查不到更新"
-    VideoWatchStatus.Checked -> when {
-        item.hasUpdate && item.lastKnownEpisode != null -> "有新集 · 更新至 ${item.lastKnownEpisode}"
-        item.lastKnownEpisode != null -> "已更新至 ${item.lastKnownEpisode}"
-        else -> "已确认暂无更新"
-    }
-}
-
-private fun watchItemStatusColor(
-    item: VideoWatchItem,
-    colors: com.lovelyreader.ui.theme.AppColors
-): Color = when {
-    item.hasUpdate -> colors.roseDust
-    item.status == VideoWatchStatus.Unavailable -> colors.softGray
-    else -> colors.cocoa
-}
-
-@Composable
 private fun VideoDiagnosticsDialog(
     diagnostics: List<VideoRequestDiagnostic>,
     onDismiss: () -> Unit
@@ -826,61 +447,6 @@ private fun VideoDiagnosticsDialog(
         },
         dismissButton = { OutlinedButton(onClick = onDismiss) { Text("关闭") } }
     )
-}
-
-@Composable
-private fun DramaTitleCard(title: VideoTitle, onClick: () -> Unit) {
-    val colors = appColors()
-    Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick), shape = MaterialTheme.shapes.medium, colors = CardDefaults.cardColors(containerColor = colors.paper), border = BorderStroke(1.dp, colors.lineColor), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)) {
-        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            DramaPoster(
-                url = title.posterUrl,
-                title = title.name,
-                modifier = Modifier.size(84.dp, 112.dp).clip(MaterialTheme.shapes.small)
-            )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(title.name, style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp), color = colors.cocoa, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                title.releaseInfo?.takeIf(String::isNotBlank)?.let { release ->
-                    Text("上映：$release", style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), color = colors.softGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                title.categoryInfo?.takeIf(String::isNotBlank)?.let { category ->
-                    Text(category, style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), color = colors.softGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                title.castInfo?.takeIf(String::isNotBlank)?.let { cast ->
-                    Text("主演：$cast", style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp), color = colors.softGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                title.updateInfo?.takeIf(String::isNotBlank)?.let { update ->
-                    Text(update, style = MaterialTheme.typography.bodySmall, color = colors.roseBeige, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                title.summary?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.softGray, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                Text("查看选集 ›", style = MaterialTheme.typography.labelMedium, color = colors.roseBeige)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DramaDownloadPreviewCard(task: VideoDownloadTask) {
-    val colors = appColors()
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = colors.paper.copy(alpha = 0.92f)),
-        border = BorderStroke(1.dp, colors.lineColor),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("${downloadSourceDisplayLabel(task.sourceId)} · ${recentEpisodeDisplayLabel(task.episodeId)}", style = MaterialTheme.typography.titleMedium, color = colors.cocoa)
-                Text(task.status.label(), style = MaterialTheme.typography.bodyMedium, color = colors.softGray)
-            }
-            Text("›", color = colors.cocoa, style = MaterialTheme.typography.headlineMedium)
-        }
-    }
 }
 
 @Composable
@@ -946,354 +512,6 @@ fun DramaDetailScreen(
 }
 
 @Composable
-private fun DramaDetailStyledScreen(
-    detailTitle: VideoTitle?, detailMessage: String, isLoading: Boolean, detailCanRetry: Boolean = false, onRetry: (() -> Unit)? = null, sources: List<VideoSource>, selectedSource: VideoSource?, episodes: List<VideoEpisode>, selectedEpisodeIds: Set<String>, onBack: () -> Unit, onSelectSource: (VideoSource) -> Unit, onToggleEpisode: (String) -> Unit, onPlayEpisode: (VideoEpisode) -> Unit, onEnqueueSelected: () -> Unit, modifier: Modifier = Modifier
-) {
-    val colors = appColors()
-    InkWashBackground(modifier.fillMaxSize()) {
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(compactEpisodeGridColumns()),
-        modifier = Modifier.fillMaxSize().background(Color.Transparent),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        item {
-            OutlinedButton(onClick = onBack, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.lineColor), colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.cocoa)) { Text("返回找剧") }
-        }
-        item {
-            SoftPanel {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.Top) {
-                    DramaPoster(url = detailTitle?.posterUrl, title = detailTitle?.name ?: "剧集详情", modifier = Modifier.size(76.dp, 108.dp).clip(MaterialTheme.shapes.small))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(detailTitle?.name ?: "剧集详情", style = MaterialTheme.typography.headlineSmall, color = colors.cocoa)
-                        Text(if (isLoading) "正在准备选集…" else detailMessage, style = MaterialTheme.typography.bodySmall, color = colors.softGray)
-                    }
-                }
-            }
-        }
-        if (detailCanRetry && onRetry != null) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                SoftPanel {
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(detailMessage, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.softGray)
-                        OutlinedButton(onClick = onRetry, enabled = !isLoading, shape = MaterialTheme.shapes.large) { Text("重试") }
-                    }
-                }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) { DramaMetadataBlock(detailTitle) }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("选择播放源", style = MaterialTheme.typography.titleMedium, color = colors.cocoa)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(sources, key = { it.id }) { source ->
-                        val selected = selectedSource?.id == source.id
-                        OutlinedButton(onClick = { onSelectSource(source) }, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, if (selected) colors.roseBeige else colors.lineColor), colors = ButtonDefaults.outlinedButtonColors(containerColor = if (selected) colors.blush else colors.paper, contentColor = if (selected) colors.roseDust else colors.cocoa)) { Text(source.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    }
-                }
-            }
-        }
-        item {
-            Button(onClick = onEnqueueSelected, enabled = selectedEpisodeIds.isNotEmpty(), modifier = Modifier.fillMaxWidth().height(50.dp), shape = MaterialTheme.shapes.large, colors = ButtonDefaults.buttonColors(containerColor = colors.roseBeige, contentColor = Color.White, disabledContainerColor = colors.almond, disabledContentColor = colors.softGray)) { Text(selectedEpisodeDownloadLabel(selectedEpisodeIds.size)) }
-        }
-        item { Text("轻点选集即可加入下载；每一集也可以直接播放。", style = MaterialTheme.typography.bodySmall, color = colors.softGray) }
-        items(episodes, key = { it.id }) { episode ->
-            val selected = episode.id in selectedEpisodeIds
-            Card(modifier = Modifier.fillMaxWidth().clickable { onToggleEpisode(episode.id) }, shape = MaterialTheme.shapes.medium, colors = CardDefaults.cardColors(containerColor = if (selected) colors.blush.copy(alpha = .55f) else colors.paper), border = BorderStroke(1.dp, if (selected) colors.roseBeige else colors.lineColor)) {
-                Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(if (selected) "已选" else "选择", style = MaterialTheme.typography.labelMedium, color = if (selected) colors.roseDust else colors.softGray)
-                    Text(episode.label, modifier = Modifier.weight(1f), color = colors.cocoa, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    OutlinedButton(onClick = { onPlayEpisode(episode) }, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.lineColor), colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.roseBeige)) { Text("播放") }
-                }
-            }
-        }
-    }
-    }
-}
-
-@Composable
-internal fun DramaDetailCompactScreen(
-    detailTitle: VideoTitle?, detailMessage: String, isLoading: Boolean,
-    detailCanRetry: Boolean = false, onRetry: (() -> Unit)? = null,
-    sources: List<VideoSource>, selectedSource: VideoSource?, episodes: List<VideoEpisode>,
-    selectedEpisodeIds: Set<String>, onBack: () -> Unit, onSelectSource: (VideoSource) -> Unit,
-    onToggleEpisode: (String) -> Unit, onPlayEpisode: (VideoEpisode) -> Unit,
-    onEnqueueSelected: () -> Unit,
-    experienceSwitch: @Composable () -> Unit,
-    modifier: Modifier = Modifier,
-    isWatched: Boolean = false,
-    onToggleWatch: () -> Unit = {}
-) {
-    val colors = appColors()
-    InkWashBackground(modifier.fillMaxSize()) {
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(compactEpisodeGridColumns()),
-        modifier = Modifier.fillMaxSize().background(Color.Transparent),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = com.lovelyreader.ui.highFidelityPhoneMetrics().pageHorizontalPaddingDp.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            // Match the concept chrome: experience switch on the left and the
-            // return affordance on the right, before the detail title.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Text("小书架", style = MaterialTheme.typography.titleMedium, color = colors.ink)
-                    experienceSwitch()
-                }
-                OutlinedButton(
-                    onClick = onBack,
-                    shape = MaterialTheme.shapes.large,
-                    border = BorderStroke(1.dp, colors.lineColor),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp)
-                ) { Text("返回找剧", color = colors.cocoa) }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Text("剧集详情", style = MaterialTheme.typography.headlineLarge, color = colors.cocoa, fontWeight = FontWeight.SemiBold)
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            DramaDetailHero(
-                detailTitle = detailTitle,
-                detailMessage = detailMessage,
-                isLoading = isLoading
-            )
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        if (isWatched) "已加入想看" else "想持续关注这部剧？",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.cocoa
-                    )
-                    Text(
-                        if (isWatched) "有新集时会在首页提醒你" else "加入后可在首页快速继续查看更新",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.softGray
-                    )
-                }
-                OutlinedButton(
-                    onClick = onToggleWatch,
-                    shape = MaterialTheme.shapes.large,
-                    border = BorderStroke(1.dp, if (isWatched) colors.roseBeige else colors.lineColor),
-                    colors = if (isWatched) {
-                        ButtonDefaults.buttonColors(containerColor = colors.blush, contentColor = colors.roseDust)
-                    } else {
-                        ButtonDefaults.outlinedButtonColors(contentColor = colors.cocoa)
-                    }
-                ) { Text(if (isWatched) "移出想看" else "加入想看") }
-            }
-        }
-        if (detailCanRetry && onRetry != null) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                SoftPanel {
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(detailMessage, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.softGray)
-                        OutlinedButton(onClick = onRetry, enabled = !isLoading, shape = MaterialTheme.shapes.large) { Text("重试") }
-                    }
-                }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("选择播放源", style = MaterialTheme.typography.titleLarge, color = colors.cocoa)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(sources, key = { it.id }) { source ->
-                        val chosen = selectedSource?.id == source.id
-                        OutlinedButton(
-                            onClick = { onSelectSource(source) }, shape = MaterialTheme.shapes.large,
-                            border = BorderStroke(1.dp, if (chosen) colors.roseBeige else colors.lineColor),
-                            colors = if (chosen) {
-                                ButtonDefaults.buttonColors(containerColor = colors.roseBeige, contentColor = Color.White)
-                            } else {
-                                ButtonDefaults.outlinedButtonColors(containerColor = colors.paper, contentColor = colors.cocoa)
-                            }
-                        ) { Text(source.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    }
-                }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            SoftPanel {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Icon(Icons.Outlined.CloudDownload, contentDescription = "下载状态", tint = colors.softGray, modifier = Modifier.size(24.dp))
-                    Text("当前片源未公开可下载 MP4", style = MaterialTheme.typography.bodyMedium, color = colors.softGray)
-                }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Text("点集号播放", style = MaterialTheme.typography.titleLarge, color = colors.cocoa)
-        }
-        items(episodes, key = { it.id }) { episode ->
-            val chosen = episode.id in selectedEpisodeIds
-            val compactLabel = dramaEpisodeDisplayLabel(episode.label)
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        if (dramaEpisodeAction(DramaEpisodeTapTarget.Card) == DramaEpisodeAction.SelectForDownload) {
-                            onToggleEpisode(episode.id)
-                        }
-                    },
-                shape = MaterialTheme.shapes.small,
-                colors = CardDefaults.cardColors(containerColor = if (chosen) colors.blush.copy(alpha = .60f) else colors.paper.copy(alpha = .90f)),
-                border = BorderStroke(1.dp, if (chosen) colors.roseBeige else colors.lineColor),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp),
-                    contentAlignment = androidx.compose.ui.Alignment.Center
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 3.dp, end = 1.dp),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier.weight(1f),
-                            contentAlignment = androidx.compose.ui.Alignment.Center
-                        ) {
-                            if (chosen) {
-                                Row(
-                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(Icons.Outlined.BarChart, contentDescription = "已选集", tint = colors.roseDust, modifier = Modifier.size(18.dp))
-                                    Text(
-                                        "第 ${compactLabel} 集",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = colors.roseDust,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            } else {
-                                Text(
-                                    compactLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = colors.cocoa,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = if (dramaEpisodeLabelCanEllipsize(episode.label)) {
-                                        TextOverflow.Ellipsis
-                                    } else {
-                                        TextOverflow.Clip
-                                    }
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .semantics { contentDescription = "播放 ${episode.label}" }
-                                .clickable {
-                                    if (dramaEpisodeAction(DramaEpisodeTapTarget.PlayButton) == DramaEpisodeAction.OpenPlayer) {
-                                        onPlayEpisode(episode)
-                                    }
-                                },
-                            contentAlignment = androidx.compose.ui.Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Outlined.PlayArrow,
-                                contentDescription = null,
-                                tint = if (chosen) colors.roseDust else colors.softGray,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Button(
-                onClick = onEnqueueSelected,
-                enabled = batchDownloadEnabled(selectedEpisodeIds.size),
-                modifier = Modifier.fillMaxWidth().height(50.dp),
-                shape = MaterialTheme.shapes.large,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.roseBeige,
-                    contentColor = Color.White,
-                    disabledContainerColor = colors.almond,
-                    disabledContentColor = colors.softGray
-                )
-            ) { Text(selectedEpisodeDownloadLabel(selectedEpisodeIds.size)) }
-        }
-    }
-    }
-}
-
-@Composable
-private fun DramaDetailHero(
-    detailTitle: VideoTitle?,
-    detailMessage: String,
-    isLoading: Boolean
-) {
-    val colors = appColors()
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
-        verticalAlignment = androidx.compose.ui.Alignment.Top
-    ) {
-            DramaPoster(
-                url = detailTitle?.posterUrl,
-                title = detailTitle?.name ?: "剧集详情",
-                modifier = Modifier
-                    .size(
-                        com.lovelyreader.ui.highFidelityPhoneMetrics().detailCoverWidthDp.dp,
-                        com.lovelyreader.ui.highFidelityPhoneMetrics().dramaDetailPosterHeightDp.dp
-                    )
-                    .clip(MaterialTheme.shapes.medium)
-            )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            detailTitle?.summary?.takeIf(String::isNotBlank)?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 24.sp),
-                    color = colors.cocoa,
-                    maxLines = 6,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (isLoading) {
-                Text("正在准备选集…", style = MaterialTheme.typography.labelMedium, color = colors.roseBeige)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DramaMetadataBlock(title: VideoTitle?) {
-    val colors = appColors()
-    val hasMetadata = title?.let {
-        listOf(it.summary, it.releaseInfo, it.castInfo, it.categoryInfo, it.updateInfo).any { value -> !value.isNullOrBlank() }
-    } == true
-    if (!hasMetadata) return
-    SoftPanel {
-        title?.summary?.takeIf(String::isNotBlank)?.let {
-            Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.cocoa, maxLines = 4, overflow = TextOverflow.Ellipsis)
-        }
-        title?.releaseInfo?.takeIf(String::isNotBlank)?.let { Text("上映：$it", style = MaterialTheme.typography.bodySmall, color = colors.softGray) }
-        title?.categoryInfo?.takeIf(String::isNotBlank)?.let { Text("分类：$it", style = MaterialTheme.typography.bodySmall, color = colors.softGray) }
-        title?.castInfo?.takeIf(String::isNotBlank)?.let { Text("主演：$it", style = MaterialTheme.typography.bodySmall, color = colors.softGray, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-        title?.updateInfo?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.roseBeige) }
-    }
-}
-
-@Composable
 private fun SourceFilterChip(
     source: VideoSource,
     selectedSource: VideoSource?,
@@ -1322,9 +540,9 @@ fun DramaPlayerScreen(
     modifier: Modifier = Modifier,
     previewPosterUrl: String? = null,
     /** Position resolved for this exact source/episode; never inferred across sources. */
-    initialPositionMs: Long = 0L,
+    initialPositionMs: Long = playback.initialPositionMs,
     /** Opaque ViewModel playback identity used to reject late checkpoints. */
-    playbackToken: Int = 0,
+    playbackToken: Int = playback.playbackToken,
     /** Persists local Media3 checkpoints; site players and cast do not call it. */
     onPlaybackPositionChanged: (Int, Long) -> Unit = { _, _ -> }
 ) {
@@ -1420,8 +638,12 @@ fun DramaPlayerScreen(
     var dlnaRenderers by remember(playbackUrl) { mutableStateOf<List<DlnaRenderer>>(emptyList()) }
     var dlnaMessage by remember(playbackUrl) { mutableStateOf("") }
     var showDlnaPicker by remember(playbackUrl) { mutableStateOf(false) }
+    var lightsOut by remember { mutableStateOf(false) }
+    val cinemaScroll = rememberScrollState()
+    BackHandler(enabled=lightsOut) { lightsOut=false }
+    LaunchedEffect(lightsOut) { if(lightsOut) cinemaScroll.scrollTo(0) }
     var showNativeFullscreen by remember(effectivePlaybackUrl) { mutableStateOf(false) }
-    val player = remember(effectivePlaybackUrl, usesSitePlayer, playback.episode?.id) {
+    val player = remember(effectivePlaybackUrl, usesSitePlayer, playback.episode?.id, playbackToken) {
         effectivePlaybackUrl?.takeUnless { usesSitePlayer }?.let { url ->
             ExoPlayer.Builder(context).build().apply {
                 setMediaItem(MediaItem.fromUri(url))
@@ -1504,6 +726,7 @@ fun DramaPlayerScreen(
                 nativeBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     nativePlaybackError = false
+                    playbackFinished = false
                     if (!resumeApplied) {
                         val resumePosition = safeResumePositionMillis(
                             latestInitialPositionMs,
@@ -1628,42 +851,35 @@ fun DramaPlayerScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .background(if (playerLayout.darkSurface) Color(0xFF111111) else Color.Black),
+            .verticalScroll(cinemaScroll)
+            .background(if (lightsOut) Color.Black else Cinema),
         verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp)
-                .background(Color(0xFF050505))
+                .background(if(lightsOut) Color.Black else Cinema)
                 .padding(horizontal = 18.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier
-                    .clickable(onClick = closePlayer)
-                    .padding(vertical = 8.dp),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text("‹", color = Color.White, style = MaterialTheme.typography.headlineMedium)
-                Text("返回选集", color = Color.White, style = MaterialTheme.typography.titleMedium)
-            }
+            Orb(Icons.AutoMirrored.Outlined.ArrowBack,"返回选集",Gold,closePlayer)
             Text(
                 dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label),
-                modifier = Modifier.weight(1f).padding(start = 12.dp),
+                modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
+            Orb(if(lightsOut) Icons.Outlined.LightMode else Icons.Outlined.Lightbulb,
+                if(lightsOut) "开灯" else "熄灯", Gold) { lightsOut = !lightsOut }
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(mediaHeight)
+                .height(if(lightsOut) (LocalConfiguration.current.screenHeightDp - 66).coerceAtLeast(160).dp else mediaHeight)
                 .background(Color.Black),
             contentAlignment = androidx.compose.ui.Alignment.Center
         ) {
@@ -1762,8 +978,32 @@ fun DramaPlayerScreen(
                 )
             }
         }
+        if (!lightsOut) {
         if (!isPosterPreview && playback.episode != null) {
-            PlaybackHelpCard(onClick = { showPlaybackHelp = true })
+            Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),
+                verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                Word("放映厅",22,Gold,Modifier.weight(1f),brush=true)
+                if (episodes.isNotEmpty()) {
+                    androidx.compose.material3.IconButton(onClick={adjacent.previous?.let(selectEpisode)},
+                        enabled=adjacent.previous!=null && !stoppingDlna && !playback.isLoading) {
+                        Icon(Icons.Outlined.SkipPrevious,"上一集",tint=if(adjacent.previous!=null && !stoppingDlna && !playback.isLoading) Gold else Color.White.copy(.38f))
+                    }
+                    androidx.compose.material3.IconButton(onClick={adjacent.next?.let(selectEpisode)},
+                        enabled=adjacent.next!=null && !stoppingDlna && !playback.isLoading) {
+                        Icon(Icons.Outlined.SkipNext,"下一集",tint=if(adjacent.next!=null && !stoppingDlna && !playback.isLoading) Gold else Color.White.copy(.38f))
+                    }
+                }
+                androidx.compose.material3.IconButton(onClick = { showPlaybackHelp = true }) {
+                    Icon(Icons.Outlined.HelpOutline, "播放帮助", tint=Gold)
+                }
+                if (player != null && !castingToTv) {
+                    var speed by remember(player) { mutableStateOf(1f) }
+                    TextButton(onClick={
+                        speed=when(speed){1f->1.25f;1.25f->1.5f;1.5f->2f;2f->.75f;else->1f}
+                        player.setPlaybackSpeed(speed)
+                    }) { Word("$speed×",15,Gold) }
+                }
+            }
             if (localPlaybackMessage.isNotBlank()) {
                 Text(
                     localPlaybackMessage,
@@ -1773,31 +1013,38 @@ fun DramaPlayerScreen(
                 )
             }
         }
-        Column(modifier = Modifier.fillMaxWidth().background(Color(0xFF171717)).padding(horizontal = 16.dp, vertical = 0.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("播放源", style = MaterialTheme.typography.titleMedium, color = Color.White, modifier = Modifier.padding(top = 12.dp))
-            if (sources.isNotEmpty()) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(sources, key = { it.id }) { item ->
-                        val selected = item.id == selectedSource?.id
-                        FilterChip(
-                            selected = selected,
-                            onClick = { if (!selected) selectSource(item) },
-                            enabled = playback.episode != null && !stoppingDlna,
-                            modifier = Modifier.widthIn(max = 180.dp),
-                            leadingIcon = if (selected) ({ Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }) else null,
-                            label = { Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = Color(0xFF292929),
-                                labelColor = Color(0xFFEDEDED),
-                                selectedContainerColor = Color(0xFFA44A36),
-                                selectedLabelColor = Color.White,
-                                selectedLeadingIconColor = Color.White
-                            )
-                        )
+        Column(Modifier.fillMaxWidth().padding(horizontal=16.dp).padding(bottom=26.dp),
+            verticalArrangement=Arrangement.spacedBy(9.dp)) {
+            if(episodes.isNotEmpty()){
+                val episodeScroll=rememberLazyListState()
+                LaunchedEffect(episodes,playback.episode?.id) {
+                    val current=episodes.indexOfFirst {it.id==playback.episode?.id}
+                    if(current>=0) episodeScroll.scrollToItem((current-2).coerceAtLeast(0))
+                }
+                LazyRow(state=episodeScroll,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    items(episodes,key={it.id}){episode->
+                        val active=episode.id==playback.episode?.id
+                        Box(Modifier.widthIn(min=54.dp).height(49.dp).clip(RoundedCornerShape(13.dp))
+                            .background(if(active)Gold else Color.White.copy(.09f))
+                            .semantics {contentDescription=if(active) "正在播放 ${episode.label}" else "播放 ${episode.label}"}
+                            .clickable(enabled=!active && !stoppingDlna) {selectEpisode(episode)}.padding(horizontal=9.dp),
+                            contentAlignment=androidx.compose.ui.Alignment.Center){
+                            Word(dramaEpisodeDisplayLabel(episode.label),15,if(active)Cinema else Color.White,bold=active)
+                        }
                     }
                 }
-            } else {
-                Text("暂无可选播放源", style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
+            }
+            if(sources.isNotEmpty()) {
+                LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp),
+                    verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                    item { Word("片源",14,Color.LightGray) }
+                    items(sources,key={it.id}) { item ->
+                        val chosen=item.id==selectedSource?.id
+                        Choice(item.label,chosen,true,Modifier.widthIn(max=180.dp)) {
+                            if(!chosen && playback.episode!=null && !stoppingDlna) selectSource(item)
+                        }
+                    }
+                }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 if (castTarget != null && !castingToTv) {
@@ -1929,37 +1176,8 @@ fun DramaPlayerScreen(
                     )
                 }
             }
-            if (episodes.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        onClick = { adjacent.previous?.let(selectEpisode) },
-                        enabled = adjacent.previous != null && !stoppingDlna && !playback.isLoading,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)
-                    ) { Text("上一集") }
-                    OutlinedButton(
-                        onClick = { adjacent.next?.let(selectEpisode) },
-                        enabled = adjacent.next != null && !stoppingDlna && !playback.isLoading,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)
-                    ) { Text("下一集") }
-                }
-                Text("快速换集", style = MaterialTheme.typography.titleMedium, color = Color.White)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(episodes, key = { it.id }) { episode ->
-                        val current = playback.episode?.id == episode.id
-                        Card(
-                            modifier = Modifier.size(width = 62.dp, height = 52.dp)
-                                .clickable(enabled = !current && !stoppingDlna) { selectEpisode(episode) },
-                            shape = MaterialTheme.shapes.small,
-                            colors = CardDefaults.cardColors(containerColor = if (current) Color(0xFF9F4533) else Color(0xFF292929)),
-                            border = BorderStroke(1.dp, if (current) Color(0xFFE85D43) else Color(0xFF3A3A3A))
-                        ) {
-                            Box(contentAlignment = androidx.compose.ui.Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                Text(episode.label.removePrefix("第").removeSuffix("集"), style = MaterialTheme.typography.labelLarge, color = Color.White)
-                            }
-                        }
-                    }
-                }
-            }
+
+        }
         }
     }
     if (showDlnaPicker) {
@@ -1999,11 +1217,12 @@ fun DramaPlayerScreen(
     }
     if (showNativeFullscreen && player != null) {
         val activity = context.findMainActivity()
+        DisposableEffect(activity) {
+            activity?.enterVideoImmersive()
+            onDispose { activity?.exitVideoImmersive() }
+        }
         Dialog(
-            onDismissRequest = {
-                showNativeFullscreen = false
-                activity?.exitVideoImmersive()
-            },
+            onDismissRequest = { showNativeFullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
@@ -2017,9 +1236,7 @@ fun DramaPlayerScreen(
                         controllerShowTimeoutMs = nativePlayerControls().showTimeoutMs
                         setFullscreenButtonClickListener {
                             showNativeFullscreen = false
-                            activity?.exitVideoImmersive()
                         }
-                        activity?.enterVideoImmersive()
                     }
                 },
                 update = { it.player = player },
@@ -2033,7 +1250,6 @@ fun DramaPlayerScreen(
                     onRetry = retryCurrentPlayback,
                     onSwitchSource = if (hasAlternativeSource) ({
                         showNativeFullscreen = false
-                        activity?.exitVideoImmersive()
                         switchPlaybackSource()
                         Unit
                     }) else null
@@ -2058,29 +1274,6 @@ private fun PlayerLoadingIndicator(message: String) {
     ) {
         CircularProgressIndicator(color = Color(0xFFEAA18F), modifier = Modifier.size(30.dp), strokeWidth = 3.dp)
         Text(message.ifBlank { "正在加载播放器…" }, color = Color.White, style = MaterialTheme.typography.bodyLarge)
-    }
-}
-
-@Composable
-private fun PlaybackHelpCard(onClick: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF252525)),
-        border = BorderStroke(1.dp, Color(0xFF6C463C))
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 10.dp),
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)
-        ) {
-            Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Color(0xFFFFB5A4), modifier = Modifier.size(22.dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("没有画面？", color = Color.White, fontWeight = FontWeight.Bold)
-                Text("可重试当前片源，或切换到其他片源", color = Color(0xFFE8D6D1), style = MaterialTheme.typography.bodySmall)
-            }
-            TextButton(onClick = onClick) { Text("自助处理", color = Color(0xFFFFB5A4)) }
-        }
     }
 }
 
@@ -2135,26 +1328,26 @@ private fun PlayerProblemPanel(
     Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF30221F)),
-        border = BorderStroke(1.dp, Color(0xFFA85C4A))
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1F1B25)),
+        border = BorderStroke(1.dp, Gold.copy(.21f))
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Color(0xFFFFB5A4), modifier = Modifier.size(23.dp))
+                Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Gold, modifier = Modifier.size(23.dp))
                 Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
-            Text(message, color = Color(0xFFFFE7DF), style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(message, color = Color(0xFFD1CAD4), style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
             if (onRetry != null || onSwitchSource != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     if (onRetry != null) {
                         Button(
                             onClick = onRetry,
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB34F3A), contentColor = Color.White)
+                            colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = Cinema)
                         ) { Text(retryLabel, maxLines = 1) }
                     }
                     if (onSwitchSource != null) {
-                        OutlinedButton(onClick = onSwitchSource, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, Color(0xFFFFB5A4))) {
+                        OutlinedButton(onClick = onSwitchSource, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, Gold)) {
                             Text("换个片源", color = Color.White, maxLines = 1)
                         }
                     }
@@ -2212,7 +1405,7 @@ private fun DramaPreviewSurface(
                         modifier = Modifier
                             .fillMaxWidth(.56f)
                             .fillMaxHeight()
-                            .background(Color(0xFFE45C45))
+                            .background(Gold)
                     )
                     Box(
                         modifier = Modifier
@@ -2229,11 +1422,12 @@ private fun DramaPreviewSurface(
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun NativePlayerSurface(
+internal fun NativePlayerSurface(
     player: ExoPlayer,
     onFullscreen: () -> Unit,
     onCheckpoint: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    immersive: Boolean = false
 ) {
     var positionMs by remember(player) { mutableStateOf(0L) }
     var durationMs by remember(player) { mutableStateOf(0L) }
@@ -2253,20 +1447,46 @@ private fun NativePlayerSurface(
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
+    var quick by remember(player) { mutableStateOf(false) }
+    var controls by remember(player, immersive) { mutableStateOf(true) }
+    LaunchedEffect(immersive, controls, isPlaying, draggedProgress, quick) {
+        if (immersive && isPlaying && controls && draggedProgress == null && !quick) {
+            delay(3500)
+            controls = false
+        }
+        if (!isPlaying) controls = true
+    }
     Box(modifier = modifier.background(Color.Black)) {
-                AndroidView(
+        AndroidView(
             factory = { viewContext ->
                 PlayerView(viewContext).apply {
                     this.player = player
                     useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                 }
             },
             update = { it.player = player },
             modifier = Modifier.fillMaxSize()
         )
-        Box(
+        Box(Modifier.fillMaxSize().pointerInput(player, immersive) {
+            awaitEachGesture {
+                val down=awaitFirstDown()
+                if (awaitLongPressOrCancellation(down.id) != null) {
+                    val original = player.playbackParameters
+                    try {
+                        player.setPlaybackSpeed(2f)
+                        quick=true
+                        waitForUpOrCancellation()
+                    } finally {
+                        player.playbackParameters=original
+                        quick=false
+                    }
+                } else if (immersive) controls = !controls
+            }
+        })
+        if (quick) Word("2×  快进中",14,Gold,Modifier.align(androidx.compose.ui.Alignment.TopCenter).padding(12.dp))
+        if (controls) Box(
             modifier = Modifier
                 .align(androidx.compose.ui.Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -2285,7 +1505,7 @@ private fun NativePlayerSurface(
                     enabled = durationMs > 0L,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
-                        activeTrackColor = Color(0xFFE45C45),
+                        activeTrackColor = Gold,
                         inactiveTrackColor = Color.White.copy(alpha = .42f),
                         disabledThumbColor = Color.White.copy(alpha = .5f),
                         disabledActiveTrackColor = Color.White.copy(alpha = .32f),
@@ -2305,7 +1525,10 @@ private fun NativePlayerSurface(
                         if (player.isPlaying) {
                             player.pause()
                             onCheckpoint()
-                        } else player.play()
+                        } else {
+                            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                            player.play()
+                        }
                         isPlaying = player.isPlaying
                     }) {
                         Icon(
@@ -2698,55 +1921,6 @@ private tailrec fun Context.findMainActivity(): com.lovelyreader.MainActivity? =
 }
 
 @Composable
-internal fun DownloadQueueStyledScreen(
-    tasks: List<VideoDownloadTask>, onBack: () -> Unit, onRefresh: () -> Unit, modifier: Modifier = Modifier
-) {
-    val colors = appColors()
-    InkWashBackground(
-        modifier = modifier.fillMaxSize(),
-        decorationStyle = com.lovelyreader.ui.HighFidelityPaperDecorationStyle.Willow
-    ) {
-    LazyColumn(modifier = Modifier.fillMaxSize().background(Color.Transparent), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = com.lovelyreader.ui.highFidelityPhoneMetrics().pageHorizontalPaddingDp.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                OutlinedButton(onClick = onBack, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.lineColor), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp)) { Text("‹  返回", color = colors.cocoa) }
-                OutlinedButton(onClick = onRefresh, shape = MaterialTheme.shapes.large, border = BorderStroke(1.dp, colors.lineColor), colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.roseBeige), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp)) { Text("↻  刷新状态") }
-            }
-        }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("下载列表", style = MaterialTheme.typography.headlineLarge.copy(fontSize = 26.sp), color = colors.cocoa, fontWeight = FontWeight.SemiBold)
-                    HighFidelityRoseMark()
-                }
-                Text("已选的视频会在这里显示下载状态。", style = MaterialTheme.typography.bodyLarge.copy(fontSize = 14.sp), color = colors.softGray)
-            }
-        }
-        if (tasks.isEmpty()) item { SoftPanel { Text("还没有下载任务", style = MaterialTheme.typography.titleMedium, color = colors.cocoa); Text("在选集页选中喜欢的剧集后，就可以把它们放进这里。", style = MaterialTheme.typography.bodySmall, color = colors.softGray) } }
-        items(tasks, key = { it.id }) { task ->
-            Card(Modifier.fillMaxWidth().height(96.dp), shape = MaterialTheme.shapes.medium, colors = CardDefaults.cardColors(containerColor = colors.paper.copy(alpha = .92f)), border = BorderStroke(1.dp, colors.lineColor), elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)) {
-                Column(Modifier.padding(horizontal = 18.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(downloadSourceDisplayLabel(task.sourceId), style = MaterialTheme.typography.titleMedium, color = colors.cocoa)
-                            Text(recentEpisodeDisplayLabel(task.episodeId), style = MaterialTheme.typography.bodyLarge, color = colors.cocoa)
-                        }
-                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            DownloadStatusChip(task.status)
-                            Text("⋮", color = colors.softGray, fontSize = 22.sp, lineHeight = 22.sp)
-                        }
-                    }
-                    if (task.status == VideoDownloadStatus.COMPLETED) {
-                        task.localUri?.let { Text(userFacingDownloadLocation(it), style = MaterialTheme.typography.bodySmall, color = colors.softGray, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    }
-                }
-            }
-        }
-    }
-    }
-}
-
-@Composable
 fun DownloadQueueScreen(
     tasks: List<VideoDownloadTask>,
     onBack: () -> Unit,
@@ -2774,20 +1948,6 @@ private fun DownloadTaskCard(task: VideoDownloadTask) {
             Text(task.status.label(), style = MaterialTheme.typography.bodySmall)
             task.localUri?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
-    }
-}
-
-@Composable
-private fun DownloadStatusChip(status: VideoDownloadStatus) {
-    val colors = appColors()
-    val (background, foreground, icon) = when (status) {
-        VideoDownloadStatus.QUEUED -> Triple(colors.almond.copy(alpha = .45f), colors.cocoa, "◷")
-        VideoDownloadStatus.DOWNLOADING -> Triple(Color(0xFFE6F0F9), Color(0xFF2C6F9E), "☁")
-        VideoDownloadStatus.COMPLETED -> Triple(Color(0xFFE6EBD9), Color(0xFF547044), "✓")
-        VideoDownloadStatus.FAILED -> Triple(Color(0xFFF6DDD3), Color(0xFFA6462C), "!")
-    }
-    androidx.compose.material3.Surface(shape = MaterialTheme.shapes.large, color = background) {
-        Text("$icon  ${status.label()}", modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), style = MaterialTheme.typography.labelMedium, color = foreground)
     }
 }
 

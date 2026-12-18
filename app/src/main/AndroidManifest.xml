@@ -37,7 +37,8 @@
             tools:node="merge" />
         <service
             android:name=".audiobook.AudiobookPlaybackService"
-            android:exported="true"
+            android:enabled="false"
+            android:exported="false"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />

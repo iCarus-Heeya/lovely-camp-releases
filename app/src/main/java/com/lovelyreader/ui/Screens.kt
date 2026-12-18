@@ -51,6 +51,13 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -366,523 +373,13 @@ fun BookshelfScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun SearchScreen(
-    results: List<SearchResult>,
-    rankingResults: List<SearchResult>,
-    randomResults: List<SearchResult>,
-    categories: List<String>,
-    romanceCategories: List<String>,
-    message: String,
-    isSearching: Boolean,
-    isLoadingRanking: Boolean,
-    isLoadingRandom: Boolean,
-    isRandomExhausted: Boolean,
-    rankingMessage: String,
-    randomMessage: String,
-    searchHistory: List<String>,
-    initialQuery: String = "",
-    onBack: () -> Unit,
-    onSearch: (String) -> Unit,
-    onRankingChanged: (RankingPeriod, String) -> Unit,
-    onRandomBrowse: (String) -> Unit,
-    onRestartRandomBrowse: (String) -> Unit,
-    onOpenResult: (SearchResult) -> Unit,
-    onAddResultToShelf: (SearchResult) -> Unit,
-    onSearchModeChanged: (String) -> Unit,
-    onCancelDiscoveryLoads: () -> Unit,
-    experienceSwitch: (@Composable () -> Unit)? = null,
-    bottomBar: @Composable () -> Unit = {}
-) {
-    var query by remember(initialQuery) { mutableStateOf(initialQuery) }
-    var mode by remember { mutableStateOf(SearchMode.Search) }
-    var period by remember { mutableStateOf(RankingPeriod.MONTH) }
-    var searchFilter by remember { mutableStateOf(SearchFilter.All) }
-    val displayCategories = remember(categories) { listOf("全部") + categories }
-    var category by remember { mutableStateOf("全部") }
-    var randomPrimaryCategory by remember { mutableStateOf("全部") }
-    var rankingCategory by remember { mutableStateOf("全部") }
-    var rankingPrimaryCategory by remember { mutableStateOf("全部") }
-
-    val displayResults = remember(results, query, searchFilter) {
-        if (query.isBlank() && searchFilter == SearchFilter.All) {
-            results
-        } else {
-            results.filter {
-                when (searchFilter) {
-                    SearchFilter.All -> true
-                    SearchFilter.Title -> it.title.contains(query, ignoreCase = true)
-                    SearchFilter.Author -> it.author.contains(query, ignoreCase = true)
-                }
-            }
-        }
-    }
-
-    Scaffold(
-        topBar = {},
-        bottomBar = bottomBar,
-        containerColor = Color.Transparent
-    ) { padding ->
-        InkWashBackground(Modifier.padding(padding).fillMaxSize()) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                .padding(horizontal = highFidelityPhoneMetrics().pageHorizontalPaddingDp.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-            item {
-                HighFidelityHeader(
-                    title = "帮老婆找书",
-                    onBack = onBack,
-                    trailing = experienceSwitch
-                )
-                HighFidelityDiscoveryTabs(
-                    selected = mode.label,
-                    labels = listOf("搜索", "首页精选", "随便看看"),
-                    onSelected = { selected ->
-                        val next = SearchMode.entries.first { it.label == selected }
-                        onCancelDiscoveryLoads()
-                        mode = next
-                        if (next == SearchMode.Rank) {
-                            onRankingChanged(period, rankingCategory)
-                        }
-                        if (next == SearchMode.Random) {
-                            onSearchModeChanged(category)
-                        }
-                    },
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-            }
-            when (mode) {
-                SearchMode.Search -> {
-                    item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SearchFilter.entries.forEach { filter ->
-                                FilterChipText(
-                                    text = filter.label,
-                                    selected = filter == searchFilter,
-                                    onClick = { searchFilter = filter }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Surface(
-                                modifier = Modifier.weight(1f).height(34.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                color = appColors().warmWhite.copy(alpha = .82f),
-                                border = BorderStroke(1.dp, appColors().almond)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Icon(Icons.Outlined.Search, contentDescription = "搜索", tint = appColors().softGray, modifier = Modifier.size(25.dp))
-                                    BasicTextField(
-                                        value = query,
-                                        onValueChange = { query = it },
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = appColors().cocoa),
-                                        decorationBox = { innerTextField ->
-                                            if (query.isBlank()) {
-                                                Text("小说名或作者，支持模糊搜索", color = appColors().softGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            }
-                                            innerTextField()
-                                        }
-                                    )
-                                }
-                            }
-                            Surface(
-                                onClick = { if (!isSearching) onSearch(query) },
-                                enabled = !isSearching,
-                                modifier = Modifier.height(34.dp),
-                                shape = RoundedCornerShape(18.dp),
-                                color = appColors().roseDust,
-                                contentColor = Color.White
-                            ) {
-                                Box(modifier = Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
-                                    Text(if (isSearching) "搜索中" else "开始搜索", maxLines = 1)
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("最近搜索", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = appColors().cocoa)
-                            if (searchHistory.isNotEmpty()) {
-                                Text(
-                                    "查看详情 ›",
-                                    fontSize = 12.sp,
-                                    color = appColors().roseBeige
-                                )
-                            }
-                        }
-                        if (searchHistory.isNotEmpty()) {
-                            // Keep the complete recent-history row in the phone viewport. A
-                            // horizontal LazyRow made the last chip look accidentally clipped
-                            // on narrow devices; equal-width chips make the state deterministic.
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                searchHistory.take(5).forEach { historyQuery ->
-                                    Surface(
-                                        onClick = {
-                                            query = historyQuery
-                                            onSearch(historyQuery)
-                                        },
-                                        modifier = Modifier.weight(1f).height(24.dp),
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = appColors().porcelain.copy(alpha = .82f),
-                                        border = BorderStroke(1.dp, appColors().lineColor)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                historyQuery,
-                                                fontSize = 10.sp,
-                                                modifier = Modifier.padding(horizontal = 3.dp),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                                Text("⌄", color = appColors().roseBeige, fontSize = 18.sp)
-                            }
-                        } else {
-                            Text("搜过的书会显示在这里", fontSize = 12.sp, color = appColors().softGray)
-                        }
-                        if (message.isNotBlank() && isHighFidelitySearchStatus(message, isSearching)) {
-                            Text(message, color = appColors().cocoa.copy(alpha = 0.7f))
-                        }
-                    }
-                    items(
-                        items = displayResults,
-                        key = { "${it.title}-${it.author}" }
-                    ) { result ->
-                        SearchResultCard(
-                            result = result,
-                            onClick = { onOpenResult(result) },
-                            onAddToShelf = { onAddResultToShelf(result) }
-                        )
-                    }
-                }
-
-                SearchMode.Rank -> {
-                    item {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(displayCategories) { item ->
-                                FilterChipText(
-                                    text = item,
-                                    selected = item == rankingPrimaryCategory,
-                                    enabled = !isLoadingRanking,
-                                    onClick = {
-                                        rankingPrimaryCategory = item
-                                        rankingCategory = item
-                                        onRankingChanged(period, rankingCategory)
-                                    }
-                                )
-                            }
-                        }
-                        if (rankingPrimaryCategory == "言情") {
-                            Spacer(Modifier.height(8.dp))
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(listOf("全部言情") + romanceCategories) { item ->
-                                    val actual = if (item == "全部言情") "言情" else item
-                                    FilterChipText(
-                                        text = item,
-                                        selected = actual == rankingCategory,
-                                        enabled = !isLoadingRanking,
-                                        onClick = {
-                                            rankingCategory = actual
-                                            onRankingChanged(period, actual)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            if (rankingCategory == "全部") "来源首页精选" else "分类精选 · $rankingCategory",
-                            color = appColors().roseBeige,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            if (isLoadingRanking) {
-                                if (rankingCategory == "全部") "正在从已适配来源首页刷新精选，请稍等..."
-                                else "正在读取「$rankingCategory」真实分类页，请稍等..."
-                            } else rankingMessage,
-                            color = appColors().cocoa.copy(alpha = 0.7f)
-                        )
-                    }
-                    if (isLoadingRanking) {
-                        item { LoadingPanel("老公正在认真挑精选") }
-                    } else if (rankingResults.isEmpty()) {
-                        item { SoftPanel { Text(rankingMessage.ifBlank { "暂时没有拿到精选内容，请稍后再试。" }) } }
-                    } else {
-                        items(
-                            items = rankingResults,
-                            key = { "${it.title}-${it.author}" }
-                        ) { result ->
-                            SearchResultCard(
-                                result = result,
-                                onClick = { onOpenResult(result) },
-                                onAddToShelf = { onAddResultToShelf(result) }
-                            )
-                        }
-                    }
-                }
-
-                SearchMode.Random -> {
-                    item {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(displayCategories) { item ->
-                                FilterChipText(
-                                    text = item,
-                                    selected = item == randomPrimaryCategory,
-                                    enabled = !isLoadingRandom,
-                                    onClick = {
-                                        randomPrimaryCategory = item
-                                        category = item
-                                        onRandomBrowse(category)
-                                    }
-                                )
-                            }
-                        }
-                        if (randomPrimaryCategory == "言情") {
-                            Spacer(Modifier.height(8.dp))
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(listOf("全部言情") + romanceCategories) { item ->
-                                    val actual = if (item == "全部言情") "言情" else item
-                                    FilterChipText(
-                                        text = item,
-                                        selected = actual == category,
-                                        enabled = !isLoadingRandom,
-                                        onClick = {
-                                            category = actual
-                                            onRandomBrowse(actual)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Button(
-                            onClick = {
-                                if (isRandomExhausted) onRestartRandomBrowse(category) else onRandomBrowse(category)
-                            },
-                            enabled = !isLoadingRandom,
-                            colors = ButtonDefaults.buttonColors(containerColor = appColors().roseBeige),
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = MaterialTheme.shapes.large
-                        ) {
-                            Text(
-                                when {
-                                    isLoadingRandom -> "正在换一批"
-                                    isRandomExhausted -> "重新开始"
-                                    else -> "换一批"
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text(
-                            if (isLoadingRandom) "正在从真实来源按「$category」随机拉取..." else randomMessage.ifBlank { "会尽量跳过本地已经看过或加入书架的书名。" },
-                            color = appColors().cocoa.copy(alpha = 0.7f)
-                        )
-                    }
-                    if (isLoadingRandom) {
-                        item { LoadingPanel("老公正在重新挑一批") }
-                    } else if (randomResults.isEmpty()) {
-                        item { SoftPanel { Text(randomMessage.ifBlank { "暂时没有拿到真实推荐，请稍后再试。" }) } }
-                    } else {
-                        items(
-                            items = randomResults,
-                            key = { "${it.title}-${it.author}" }
-                        ) { result ->
-                            SearchResultCard(
-                                result = result,
-                                onClick = { onOpenResult(result) },
-                                onAddToShelf = { onAddResultToShelf(result) }
-                            )
-                        }
-                    }
-                }
-            }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LoadingPanel(text: String) {
-    SoftPanel {
-        LinearProgressIndicator(
-            color = appColors().roseBeige,
-            trackColor = appColors().almond,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Text(text, fontWeight = FontWeight.Medium)
-        Text("如果来源站点响应慢，这里会安静等真实数据回来。", color = appColors().cocoa.copy(alpha = 0.68f))
-    }
-}
-
-private fun isHighFidelitySearchStatus(message: String, isSearching: Boolean): Boolean {
-    if (isSearching) return true
-    return message.contains("失败") || message.contains("错误") || message.contains("网络") ||
-        message.contains("超时") || message.contains("找到") || message.contains("暂无")
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun BookDetailScreen(
-    result: SearchResult,
-    detail: BookDetail?,
-    onBack: () -> Unit,
-    onAddToShelf: () -> Unit,
-    onAuthorClick: (String) -> Unit = {},
-    experienceSwitch: (@Composable () -> Unit)? = null,
-    bottomBar: @Composable () -> Unit = {}
-) {
-    Scaffold(
-        topBar = {},
-        bottomBar = bottomBar,
-        containerColor = appColors().cream
-    ) { padding ->
-        InkWashBackground(
-            modifier = Modifier
-                .padding(padding)
-                .fillMaxSize()
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = highFidelityPhoneMetrics().pageHorizontalPaddingDp.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)
-            ) {
-            item {
-                if (highFidelityChromePlacement(BookPage.Detail) == HighFidelityChromePlacement.BelowHeader) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("小书架", style = MaterialTheme.typography.titleMedium, color = appColors().ink)
-                        Spacer(Modifier.width(18.dp))
-                        Text("追剧", style = MaterialTheme.typography.titleMedium, color = appColors().cocoa.copy(alpha = .82f))
-                        Spacer(Modifier.weight(1f))
-                        experienceSwitch?.invoke()
-                    }
-                    Spacer(Modifier.height(12.dp))
-                }
-                HighFidelityHeader(
-                    title = "书籍详情",
-                    onBack = onBack,
-                    trailing = null
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(22.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                        BookCoverImage(
-                            url = detail?.book?.coverUrl ?: result.coverUrl,
-                            title = detail?.book?.title ?: result.title,
-                            author = detail?.book?.author ?: result.author,
-                            modifier = Modifier
-                                .width(highFidelityPhoneMetrics().detailCoverWidthDp.dp)
-                                .height(highFidelityPhoneMetrics().detailCoverHeightDp.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(detail?.book?.title ?: result.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                             val rawAuthor = detail?.book?.author ?: result.author
-                             val author = rawAuthor.ifBlank { "未知作者" }
-                             Row(
-                                 modifier = Modifier
-                                     .then(
-                                         if (rawAuthor.isBlank()) {
-                                             Modifier
-                                         } else {
-                                             Modifier
-                                                 .clickable { onAuthorClick(normalizedAuthorSearchQuery(rawAuthor)) }
-                                                 .semantics { contentDescription = "搜索作者 $author" }
-                                         }
-                                     ),
-                                 verticalAlignment = Alignment.CenterVertically
-                             ) {
-                                 Text(author, color = appColors().roseDust, style = MaterialTheme.typography.titleMedium)
-                                 Icon(Icons.Outlined.KeyboardArrowRight, contentDescription = null, tint = appColors().roseDust, modifier = Modifier.size(20.dp))
-                             }
-                             detail?.category?.takeIf(String::isNotBlank)?.let {
-                                 Surface(
-                                     shape = RoundedCornerShape(10.dp),
-                                     color = appColors().almond.copy(alpha = .72f)
-                                 ) {
-                                     Text(it, color = appColors().cocoa.copy(alpha = .78f), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                                 }
-                             }
-                             detail?.wordCountOrSize?.takeIf(String::isNotBlank)?.let { Text(it, color = appColors().cocoa.copy(alpha = .68f), style = MaterialTheme.typography.bodyMedium) }
-                        }
-                }
-            }
-            item {
-                SoftPanel {
-                    HighFidelitySectionTitle("简介")
-                    Text(
-                        (detail?.book?.summary ?: result.summary).ifBlank { "这个来源没有给简介，但可以先收进书架。" },
-                        style = MaterialTheme.typography.bodyMedium,
-                        lineHeight = 24.sp,
-                        color = appColors().ink
-                    )
-                }
-            }
-            detail?.latestChapter?.takeIf(String::isNotBlank)?.let { latest ->
-                item {
-                    SoftPanel {
-                        HighFidelitySectionTitle("最新章节")
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(latest, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                            Icon(Icons.Outlined.KeyboardArrowRight, contentDescription = null, tint = appColors().softGray)
-                        }
-                    }
-                }
-            }
-            val offlineCapability = detail?.offlineLabel ?: capabilityLabel(result)
-            if (shouldShowOfflineCapabilityPanel(offlineCapability)) {
-                item {
-                    SoftPanel {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Icon(Icons.Outlined.Download, contentDescription = null, tint = appColors().roseDust, modifier = Modifier.size(28.dp))
-                            Text(offlineCapability, style = MaterialTheme.typography.bodyLarge, color = appColors().ink)
-                        }
-                    }
-                }
-            }
-            item {
-                Button(
-                    onClick = onAddToShelf,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = appColors().roseDust),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Text("加入书架", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun ReaderScreen(
+internal fun ReaderScreen(
+    requestedMark: StarMark? = null,
+    existingMarks: List<com.lovelyreader.domain.Bookmark> = emptyList(),
+    onSaveMark: (StarMark) -> Unit = {},
+    onRemoveMark: (com.lovelyreader.domain.Bookmark) -> Unit = {},
     book: Book,
     chapterContent: ChapterContent?,
     isLoadingChapter: Boolean,
@@ -935,6 +432,22 @@ fun ReaderScreen(
         Color(0xCCFFFDF9)
     }
     val readerScope = rememberCoroutineScope()
+    val activityView = LocalView.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var find by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var jumpBack by remember { mutableStateOf<Int?>(null) }
+    var timer by remember { mutableStateOf(0) }
+    var timerPanel by remember { mutableStateOf(false) }
+    var markers by remember(book.id) { mutableStateOf(existingMarks) }
+    var savedIndex by remember(book.id) { mutableStateOf(initialScrollIndex) }
+    val textLayouts = remember(book.id) { mutableMapOf<Int,androidx.compose.ui.text.TextLayoutResult>() }
+    DisposableEffect(activityView) {
+        val listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (!focused) timer=0 }
+        activityView.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+        onDispose { if (activityView.viewTreeObserver.isAlive) activityView.viewTreeObserver.removeOnWindowFocusChangeListener(listener) }
+    }
+
 
     var currentProgress by remember { mutableStateOf(0f) }
     var dragProgress by remember { mutableStateOf<Float?>(null) }
@@ -959,9 +472,9 @@ fun ReaderScreen(
         bottomBar = {},
         containerColor = readerChrome
     ) { contentPadding ->
-        InkWashBackground(
+        Box(
             Modifier
-                .fillMaxSize()
+                .fillMaxSize().background(readerChrome)
                 // The reader draws its own chrome insets so that paginated
                 // text stays below the overlaid toolbar and bottom menu.
                 // Consume Scaffold's padding to keep that deliberate layout
@@ -1007,9 +520,9 @@ fun ReaderScreen(
                 mutableStateOf(listOf<ReaderChapter>())
             }
             var pageLayoutGeneration by remember(book.id) { mutableStateOf(0) }
-            LaunchedEffect(rawText, fontSize, pageWidthPx, pageHeightPx) {
+            LaunchedEffect(rawText, fontSize, lineSpacing, pageWidthPx, pageHeightPx) {
                 if (rawText.isBlank() || pageWidthPx <= 0 || pageHeightPx <= 0) return@LaunchedEffect
-                val cacheKey = PageCacheKey(book.id, fontSize, lineSpacing, pageWidthPx, pageHeightPx)
+                val cacheKey = PageCacheKey(book.id, rawText.hashCode(), fontSize, lineSpacing, pageWidthPx, pageHeightPx)
                 val cached = readerPageCache[cacheKey]
                 if (cached != null && cached.pages.isNotEmpty() && rawText.isNotBlank()) {
                     pages = cached.pages
@@ -1018,7 +531,8 @@ fun ReaderScreen(
                     return@LaunchedEffect
                 }
                 val result = withContext(Dispatchers.Default) {
-                    paginateReaderText(rawText, textStyle, textMeasurer, pageWidthPx, pageHeightPx)
+                    paginateReaderText(rawText, textStyle, textMeasurer, pageWidthPx, pageHeightPx,
+                        includeFrontMatter = LOCAL_TXT in book.sourceIds)
                 }
                 pages = result.pages
                 chapters = result.chapters
@@ -1072,9 +586,12 @@ fun ReaderScreen(
             }
 
             fun saveCurrentPosition() {
-                if (pages.isEmpty() || pagerState == null) return
-                val percent = (currentProgress * 100).roundToInt().coerceIn(0, 100)
-                onPositionChanged(percent, pagerState.currentPage.coerceIn(0, pages.size - 1), 0)
+                if (pages.isEmpty() || pagerState == null || !hasRestoredPosition) return
+                val page = pagerState.currentPage.coerceIn(0,pages.lastIndex)
+                if (page == savedIndex && requestedMark == null) return
+                savedIndex = page
+                val percent = (100f * page / pages.lastIndex.coerceAtLeast(1)).roundToInt()
+                onPositionChanged(percent, page, 0)
             }
 
             val navigateBack = {
@@ -1127,7 +644,7 @@ fun ReaderScreen(
                             (target.toFloat() / (pages.size - 1)).coerceIn(0f, 1f)
                         }
                     } else if (!hasRestoredPosition && chapterContent != null) {
-                        val target = initialScrollIndex.coerceIn(0, pages.size - 1)
+                        val target = requestedMark?.let { markDestination(it, pages) } ?: initialScrollIndex.coerceIn(0, pages.size - 1)
                         if (target > 0) {
                             pagerState.scrollToPage(target)
                         }
@@ -1137,11 +654,20 @@ fun ReaderScreen(
                             (target.toFloat() / (pages.size - 1)).coerceIn(0f, 1f)
                         }
                         hasRestoredPosition = true
+                        if (requestedMark != null) saveCurrentPosition()
                     }
                 }
             }
 
             if (pagerState != null) {
+                LaunchedEffect(timer, pagerState.currentPage, pagerState.isScrollInProgress) {
+                    if (timer > 0 && !pagerState.isScrollInProgress) {
+                        delay(timer * 1000L)
+                        if (activityView.hasWindowFocus() && pagerState.currentPage < pages.lastIndex) {
+                            pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                        } else timer=0
+                    }
+                }
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize(),
@@ -1157,7 +683,21 @@ fun ReaderScreen(
                         targetValue = if (pageOffset >= 0f) 0.12f else 0.04f,
                         label = "leftShadow"
                     )
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    Box(modifier = Modifier.fillMaxSize().drawWithContent {
+                        drawContent()
+                        val fold = absOffset * size.width * .35f
+                        if (fold > 1f) {
+                            val path = androidx.compose.ui.graphics.Path().apply {
+                                moveTo(size.width-fold,size.height)
+                                lineTo(size.width,size.height-fold)
+                                lineTo(size.width-fold*.86f,size.height-fold*.86f)
+                                close()
+                            }
+                            drawPath(path,Brush.linearGradient(listOf(readerChrome,readerTextColor.copy(.48f)),
+                                androidx.compose.ui.geometry.Offset(size.width-fold,size.height-fold),
+                                androidx.compose.ui.geometry.Offset(size.width,size.height)))
+                        }
+                    }) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -1171,8 +711,15 @@ fun ReaderScreen(
                                 .padding(start = startPadding, end = endPadding, top = topPadding, bottom = bottomPadding)
                         ) {
                             key(pages.getOrElse(page) { "" }) {
-                                Text(
-                                    text = pages[page],
+                                DisposableEffect(page) { onDispose { textLayouts.remove(page) } }
+                                if (page == 0 && LOCAL_TXT in book.sourceIds && book.title.length <= 22 &&
+                                    query.isBlank() && pages[page].lines().filter(String::isNotBlank) == listOf(book.title,"作者：${book.author}")) {
+                                    ChapterOpener("作者：${book.author}", book.title, readerTextColor)
+                                } else if (query.isBlank() && pages[page].length < 64 && chapters.any { it.startPageIndex == page && it.title == pages[page] }) {
+                                    ChapterOpener(book.title,pages[page],readerTextColor)
+                                } else Text(
+                                    text = pageHighlights(pages[page],query),
+                                    onTextLayout = { textLayouts[page]=it },
                                     style = textStyle.copy(color = readerTextColor)
                                 )
                             }
@@ -1206,8 +753,24 @@ fun ReaderScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(pages.size, showReaderChrome) {
-                        detectTapGestures { offset ->
+                    .pointerInput(pages,showReaderChrome,timer) {
+                        detectTapGestures(onPress = { if (timer>0) timer=0 },
+                            onLongPress = { point ->
+                                val current = pagerState?.currentPage ?: return@detectTapGestures
+                                val text = pages.getOrNull(current) ?: return@detectTapGestures
+                                val at = textLayouts[current]?.getOffsetForPosition(
+                                    point - androidx.compose.ui.geometry.Offset(startPadding.toPx(),topPadding.toPx())
+                                )?.coerceIn(0,text.length) ?: 0
+                                val line = text.substring(0,at).substringAfterLast('\n')+text.substring(at).substringBefore('\n')
+                                val quote = line.trim().ifBlank { text.trim() }.take(180)
+                                val mark = StarMark(current,quote,quote.take(24))
+                                if (markers.none { it.label == mark.label() }) {
+                                    onSaveMark(mark)
+                                    markers = markers + com.lovelyreader.domain.Bookmark(book.id, chapterContent?.url.orEmpty(), mark.label())
+                                }
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                ctx.tip("摘录已放入足迹")
+                            }) { offset ->
                             val width = size.width
                             when {
                                 offset.x < width * 0.33f && pagerState != null -> {
@@ -1231,6 +794,36 @@ fun ReaderScreen(
                         }
                     }
             )
+
+            if (pagerState != null) {
+                if (find) FindPassage(pages,query,{find=false}) { target, phrase ->
+                    find=false
+                    query=phrase
+                    if (jumpBack==null) jumpBack=pagerState.currentPage
+                    showReaderBottomMenu=false
+                    readerScope.launch { pagerState.scrollToPage(target) }
+                }
+                if (timerPanel) androidx.compose.material3.AlertDialog(
+                    onDismissRequest={timerPanel=false},title={Text("自动翻页")},
+                    text={Column { listOf(5,10,15,30,60).forEach { seconds ->
+                        TextButton(onClick={timerPanel=false; timer=seconds; showReaderChrome=false; showReaderBottomMenu=false}) {
+                            Text("每 $seconds 秒翻一页")
+                        }
+                    } }},confirmButton={TextButton(onClick={timerPanel=false}){Text("关闭")}})
+                val page=pagerState.currentPage
+                if (timer>0 || jumpBack!=null || !showReaderBottomMenu) Row(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(readerChrome.copy(.88f)).padding(horizontal=18.dp,vertical=3.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Word(chapters.lastOrNull { it.startPageIndex<=page }?.title ?: book.title,12,readerTextColor.copy(.68f),Modifier.weight(1f))
+                    val origin=jumpBack
+                    if (origin!=null) Word("回到第 ${origin+1} 页",13,readerTextColor,Modifier.clickable {
+                        readerScope.launch { pagerState.scrollToPage(origin.coerceAtMost(pages.lastIndex)) }
+                        query="";jumpBack=null
+                    }.padding(8.dp))
+                    else if(timer>0) Word("停止自动翻页",13,readerTextColor,Modifier.clickable {timer=0}.padding(8.dp))
+                    else Word("${page+1} / ${pages.size}",12,readerTextColor.copy(.67f))
+                }
+            }
 
             AnimatedVisibility(
                 visible = showReaderChrome,
@@ -1256,6 +849,29 @@ fun ReaderScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (pagerState!=null) {
+                        val page = pagerState.currentPage
+                        val existing = markers.firstOrNull {
+                            val m = StarMark.read(it)
+                            m?.page == page && m.quote.isBlank()
+                        }
+                        IconButton(onClick={ find=true },modifier=Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.Search,"查找原文",tint=readerTextColor)
+                        }
+                        IconButton(onClick={timerPanel=true},modifier=Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.Timer,"自动翻页",tint=readerTextColor)
+                        }
+                        IconButton(onClick={
+                            if(existing!=null) { onRemoveMark(existing); markers=markers-existing }
+                            else {
+                                val mark=StarMark(page,"",pages[page].trim().take(24))
+                                onSaveMark(mark)
+                                markers=markers+com.lovelyreader.domain.Bookmark(book.id,chapterContent?.url.orEmpty(),mark.label())
+                            }
+                        },modifier=Modifier.size(36.dp)) {
+                            Icon(if(existing!=null) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,if(existing!=null)"移除书签" else "添加书签",tint=readerTextColor)
+                        }
+                    }
                     TextButton(onClick = { showProgressSlider = !showProgressSlider }) {
                         Text(progressLabelOverride ?: String.format(Locale.US, "%.1f%%", currentProgress * 100f), color = readerTextColor)
                     }
@@ -1596,398 +1212,7 @@ private fun MenuIconButton(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun SettingsScreen(
-    notes: List<String>,
-    onBack: () -> Unit,
-    bottomBar: @Composable () -> Unit = {},
-    currentTheme: AppTheme = AppTheme.Warm,
-    onThemeChanged: (AppTheme) -> Unit = {},
-    updateMessage: String = "",
-    updateAvailable: com.lovelyreader.update.UpdateManifest? = null,
-    updateDownloadProgress: UpdateDownloadProgress? = null,
-    onCheckUpdate: () -> Unit = {},
-    onInstallUpdate: (com.lovelyreader.update.UpdateManifest) -> Unit = {},
-    updateHistory: List<UpdateHistoryEntry> = emptyList(),
-    updateHistoryMessage: String = "",
-    onLoadUpdateHistory: () -> Unit = {},
-    updateCoverUrl: String? = null,
-    onExportBackup: () -> Unit = {},
-    onImportBackup: () -> Unit = {},
-    backupMessage: String = ""
-) {
-    val noteOfTheMoment = remember { WarmPhrases.notes.random() }
-    Scaffold(
-        bottomBar = bottomBar,
-        containerColor = Color.Transparent
-    ) { padding ->
-        InkWashBackground(
-            modifier = Modifier.padding(padding).fillMaxSize(),
-            decorationStyle = HighFidelityPaperDecorationStyle.Willow
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 20.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 26.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-            item {
-                SettingsHeroHeader()
-            }
-            item {
-                HighFidelityUpdatePanel(
-                    updateMessage = updateMessage,
-                    updateAvailable = updateAvailable,
-                    updateDownloadProgress = updateDownloadProgress,
-                    onCheckUpdate = onCheckUpdate,
-                    onInstallUpdate = onInstallUpdate,
-                    onLoadUpdateHistory = onLoadUpdateHistory,
-                    updateCoverUrl = updateCoverUrl
-                )
-            }
-            item {
-                BackupPanel(
-                    onExportBackup = onExportBackup,
-                    onImportBackup = onImportBackup,
-                    message = backupMessage
-                )
-            }
-            if (updateHistory.isNotEmpty() || updateHistoryMessage.isNotBlank()) {
-                item {
-                    Spacer(Modifier.height(highFidelitySettingsLayout().historyTopSpacingDp.dp))
-                    VersionHistoryPanel(
-                        updateHistory = updateHistory,
-                        updateHistoryMessage = updateHistoryMessage
-                    )
-                }
-            }
-            item {
-                ThemeSettingsPanel(currentTheme = currentTheme, onThemeChanged = onThemeChanged)
-            }
-            item {
-                SourceManagementPanel()
-            }
-            item {
-                NotesPanel(noteOfTheMoment = noteOfTheMoment, notes = notes)
-            }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BackupPanel(onExportBackup: () -> Unit, onImportBackup: () -> Unit, message: String) {
-    SoftPanel {
-        Text("营地备份", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
-        Text(
-            "导出书架、书签、想看清单和阅读及观看进度。导入前会校验文件完整性。",
-            color = appColors().cocoa.copy(alpha = .72f)
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(onClick = onImportBackup, modifier = Modifier.weight(1f)) { Text("导入备份") }
-            Button(
-                onClick = onExportBackup,
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = appColors().roseDust)
-            ) { Text("导出备份") }
-        }
-        message.takeIf(String::isNotBlank)?.let {
-            Text(it, color = appColors().roseDust, style = MaterialTheme.typography.bodySmall)
-        }
-    }
-}
-
-@Composable
-private fun SettingsHeroHeader() {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(
-                text = highFidelitySettingsTitle(),
-                style = MaterialTheme.typography.displaySmall.copy(fontSize = 24.sp),
-                color = appColors().ink
-            )
-            HighFidelityRoseMark()
-        }
-        Surface(
-            modifier = Modifier.size(44.dp),
-            shape = androidx.compose.foundation.shape.CircleShape,
-            color = appColors().warmWhite.copy(alpha = .56f),
-            border = BorderStroke(1.dp, appColors().lineColor)
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Settings,
-                contentDescription = "设置",
-                tint = appColors().cocoa,
-                modifier = Modifier.padding(8.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun HighFidelityUpdatePanel(
-    updateMessage: String,
-    updateAvailable: com.lovelyreader.update.UpdateManifest?,
-    updateDownloadProgress: UpdateDownloadProgress?,
-    onCheckUpdate: () -> Unit,
-    onInstallUpdate: (com.lovelyreader.update.UpdateManifest) -> Unit,
-    onLoadUpdateHistory: () -> Unit,
-    updateCoverUrl: String?
-) {
-    val settingsLayout = highFidelitySettingsLayout()
-    LaunchedEffect(Unit) { onLoadUpdateHistory() }
-    SoftPanel {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(
-                imageVector = Icons.Outlined.Refresh,
-                contentDescription = null,
-                tint = appColors().cocoa,
-                modifier = Modifier.size(30.dp)
-            )
-            Text("应用更新", style = MaterialTheme.typography.headlineSmall.copy(fontSize = 20.sp), color = appColors().ink)
-        }
-        Text(
-            highFidelityUpdateDescription(),
-            style = MaterialTheme.typography.bodyLarge.copy(
-                fontSize = settingsLayout.updateDescriptionTextSizeSp.sp,
-                lineHeight = settingsLayout.updateDescriptionLineHeightSp.sp
-            ),
-            color = appColors().cocoa.copy(alpha = .82f),
-            modifier = Modifier.padding(top = 2.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        androidx.compose.material3.HorizontalDivider(
-            modifier = Modifier.padding(vertical = 6.dp),
-            color = appColors().lineColor
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            if (highFidelityUpdateCardUsesCover(updateCoverUrl)) {
-                BookCoverImage(
-                    url = updateCoverUrl,
-                    title = "老婆的小营地",
-                    author = "新版本",
-                    showAuthor = false,
-                    modifier = Modifier
-                        .size(width = settingsLayout.updateCoverWidthDp.dp, height = settingsLayout.updateCoverHeightDp.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                )
-            } else {
-                Surface(
-                    modifier = Modifier.size(
-                        width = settingsLayout.updateCoverWidthDp.dp,
-                        height = settingsLayout.updateCoverHeightDp.dp
-                    ),
-                    shape = RoundedCornerShape(20.dp),
-                    color = appColors().cocoa,
-                    border = BorderStroke(1.dp, appColors().roseBeige)
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxSize().padding(10.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Icon(Icons.Outlined.AutoStories, contentDescription = null, tint = appColors().almond, modifier = Modifier.size(30.dp))
-                        Text("老婆的小营地", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Text(if (updateAvailable == null) "当前版本" else "新版本", color = appColors().almond, fontSize = 12.sp)
-                    }
-                }
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    updateAvailable?.let { "发现新版本 ${it.versionName}" } ?: "当前版本已安装",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = appColors().ink
-                )
-                Text(
-                    updateAvailable?.let { highFidelityUserUpdateNotes(it.notes) }
-                        ?: updateMessage.ifBlank { "点击检查，看看有没有新的小惊喜。" },
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = appColors().cocoa.copy(alpha = .8f)
-                )
-            }
-        }
-        updateDownloadProgress?.let { progress ->
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    formatUpdateDownloadProgress(progress),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = appColors().roseDust,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (isUpdateDownloadActive(progress)) {
-                    if (progress.phase == UpdateDownloadPhase.Connecting) {
-                        LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth().height(6.dp),
-                            color = appColors().roseDust,
-                            trackColor = appColors().almond.copy(alpha = .65f)
-                        )
-                    } else progress.fraction?.let { fraction ->
-                        LinearProgressIndicator(
-                            progress = { fraction },
-                            modifier = Modifier.fillMaxWidth().height(6.dp),
-                            color = appColors().roseDust,
-                            trackColor = appColors().almond.copy(alpha = .65f)
-                        )
-                    } ?: LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().height(6.dp),
-                        color = appColors().roseDust,
-                        trackColor = appColors().almond.copy(alpha = .65f)
-                    )
-                }
-            }
-        }
-        OutlinedButton(
-            onClick = onCheckUpdate,
-            enabled = !isUpdateDownloadActive(updateDownloadProgress),
-            modifier = Modifier.fillMaxWidth().height(settingsLayout.updateActionHeightDp.dp),
-            shape = RoundedCornerShape(28.dp),
-            border = BorderStroke(1.dp, appColors().roseBeige),
-            colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(contentColor = appColors().cocoa)
-        ) { Text("检查更新", fontSize = 17.sp, fontWeight = FontWeight.Medium) }
-        updateAvailable?.let { manifest ->
-            Button(
-                onClick = { onInstallUpdate(manifest) },
-                enabled = !isUpdateDownloadActive(updateDownloadProgress),
-                modifier = Modifier.fillMaxWidth().height(settingsLayout.updateActionHeightDp.dp),
-                shape = RoundedCornerShape(28.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = appColors().roseDust, contentColor = Color.White)
-            ) { Text(highFidelityUpdateActionLabel(manifest.versionName), fontSize = 17.sp, fontWeight = FontWeight.Medium) }
-        }
-    }
-}
-
-@Composable
-private fun VersionHistoryPanel(
-    updateHistory: List<UpdateHistoryEntry>,
-    updateHistoryMessage: String
-) {
-    SoftPanel {
-        Text("版本记录", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
-        if (updateHistoryMessage.isNotBlank()) {
-            Text(updateHistoryMessage, style = MaterialTheme.typography.bodySmall, color = appColors().softGray)
-        }
-        updateHistory.forEach { entry ->
-            Surface(
-                color = appColors().paper.copy(alpha = .76f),
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, appColors().lineColor),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("v${entry.versionName}", fontWeight = FontWeight.SemiBold, color = appColors().ink)
-                        entry.publishedAt?.takeIf(String::isNotBlank)?.let {
-                            Text(formatUpdateDate(it), style = MaterialTheme.typography.bodySmall, color = appColors().softGray)
-                        }
-                    }
-                    Text(highFidelityUserUpdateNotes(entry.notes), style = MaterialTheme.typography.bodyMedium, color = appColors().cocoa.copy(alpha = .76f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ThemeSettingsPanel(currentTheme: AppTheme, onThemeChanged: (AppTheme) -> Unit) {
-    SoftPanel {
-        Text("阅读外观", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
-        Text("已启用奶油纸感、滚动进度、字号调节和晚安灯。", color = appColors().cocoa.copy(alpha = 0.7f))
-        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ThemeChip(text = "玫瑰晨曦", selected = currentTheme == AppTheme.Warm, onClick = { onThemeChanged(AppTheme.Warm) }, modifier = Modifier.weight(1f))
-                ThemeChip(text = "紫红渐变", selected = currentTheme == AppTheme.PurpleMagenta, onClick = { onThemeChanged(AppTheme.PurpleMagenta) }, modifier = Modifier.weight(1f))
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ThemeChip(text = "薄荷奶绿", selected = currentTheme == AppTheme.MintCream, onClick = { onThemeChanged(AppTheme.MintCream) }, modifier = Modifier.weight(1f))
-                ThemeChip(text = "海雾清晨", selected = currentTheme == AppTheme.SeaFog, onClick = { onThemeChanged(AppTheme.SeaFog) }, modifier = Modifier.weight(1f))
-            }
-        }
-    }
-}
-
-@Composable
-private fun SourceManagementPanel() {
-    SoftPanel {
-        Text("来源管理", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
-        Text(
-            "已预置来源会在搜索时自动尝试；不可用来源会被跳过，不影响其他来源。",
-            color = appColors().cocoa.copy(alpha = 0.7f)
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("爱下", "奇书", "勤看", "知轩", "久久", "言情").forEach { label ->
-                Surface(
-                    color = appColors().blush.copy(alpha = .56f),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, appColors().lineColor),
-                    modifier = Modifier.weight(1f)
-                ) { Text(label, modifier = Modifier.padding(vertical = 8.dp), textAlign = TextAlign.Center, color = appColors().cocoa, fontSize = 12.sp) }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NotesPanel(noteOfTheMoment: String, notes: List<String>) {
-    if (notes.isEmpty()) return
-    SoftPanel {
-        Text("小纸条", style = MaterialTheme.typography.titleLarge, color = appColors().ink)
-        Text(noteOfTheMoment, style = MaterialTheme.typography.bodyLarge, color = appColors().cocoa.copy(alpha = .82f))
-        notes.take(3).forEach { note ->
-            Text(note, style = MaterialTheme.typography.bodyMedium, color = appColors().softGray)
-        }
-    }
-}
-
 fun ordinarySettingsSectionLabels(): List<String> = listOf("阅读外观", "应用更新", "来源管理")
-
-private fun formatUpdateDate(value: String): String = value
-    .replace('T', ' ')
-    .replace(Regex("Z$"), "")
-    .take(16)
-
-@Composable
-private fun ThemeChip(
-    text: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val backgroundColor by animateColorAsState(
-        targetValue = if (selected) appColors().roseBeige else appColors().warmWhite,
-        label = "themeChipBg"
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (selected) Color.White else appColors().cocoa.copy(alpha = 0.7f),
-        label = "themeChipText"
-    )
-    val borderColor = if (selected) appColors().roseBeige else appColors().lineColor
-    Surface(
-        color = backgroundColor,
-        shape = MaterialTheme.shapes.medium,
-        border = BorderStroke(1.dp, borderColor),
-        modifier = modifier.clickable(onClick = onClick)
-    ) {
-        Text(
-            text = text,
-            color = contentColor,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
 
 @Composable
 private fun SyncSettingsPanel(
@@ -2270,103 +1495,6 @@ private fun formatDownloadBytes(bytes: Long): String {
     return "${bytes / (1024L * 1024L)} MB"
 }
 
-@Composable
-private fun SearchResultCard(result: SearchResult, onClick: () -> Unit, onAddToShelf: () -> Unit) {
-    SoftPanel(modifier = Modifier.height(highFidelityPhoneMetrics().searchResultCardHeightDp.dp).clickable(onClick = onClick), innerPadding = 8.dp) {
-        Row(
-            // Keep the concept's portrait cover and actions in separate
-            // columns. The actions belong below the summary, never on top of
-            // the cover image.
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.Top
-        ) {
-            BookCoverImage(
-                url = result.coverUrl,
-                title = result.title,
-                author = result.author,
-                modifier = Modifier
-                    .width(highFidelityPhoneMetrics().searchResultCoverWidthDp.dp)
-                    .height(highFidelityPhoneMetrics().searchResultCoverHeightDp.dp),
-                showAuthor = false
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    result.title,
-                    style = MaterialTheme.typography.titleLarge.copy(fontSize = 16.sp),
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = appColors().cocoa
-                )
-                Text(
-                    result.author.ifBlank { "未知作者" },
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                    color = appColors().roseDust,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    result.summary.ifBlank { "来源暂未提供简介" },
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp, lineHeight = 16.sp),
-                    color = appColors().cocoa.copy(alpha = 0.75f),
-                    maxLines = if (highFidelitySearchResultActionsInline()) 2 else 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                if (highFidelitySearchResultActionsInline()) {
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            capabilityLabel(result),
-                            modifier = Modifier.weight(1f).clickable(onClick = onAddToShelf).padding(vertical = 2.dp),
-                            fontSize = 12.sp,
-                            color = appColors().roseDust,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            "查看详情  ›",
-                            modifier = Modifier.clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 2.dp),
-                            fontSize = 12.sp,
-                            color = appColors().roseDust,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private enum class SearchMode(val label: String) {
-    Search("搜索"),
-    Rank("首页精选"),
-    Random("随便看看")
-}
-
-private enum class SearchFilter(val label: String) {
-    All("综合"),
-    Title("书名"),
-    Author("作者")
-}
-
-private fun capabilityLabel(result: SearchResult): String {
-    return when {
-        SourceCapability.READ_CHAPTER in result.capabilities -> "可在书架阅读"
-        SourceCapability.TXT_IMPORT in result.capabilities -> "可下载 TXT 并在书架阅读"
-        SourceCapability.EPUB_IMPORT in result.capabilities -> "可导入 EPUB 并在书架阅读"
-        else -> "暂不支持站内阅读"
-    }
-}
-
 internal fun normalizedAuthorSearchQuery(author: String): String = author.trim()
 
 /** Negative capability copy is informational, not a user action. */
@@ -2536,11 +1664,17 @@ private val chapterTitlePattern = Regex(
     RegexOption.MULTILINE
 )
 
-private fun splitIntoChapters(text: String): List<Pair<String, String>> {
+internal fun splitIntoChapters(text: String, includeFrontMatter: Boolean = false): List<Pair<String, String>> {
     val matches = chapterTitlePattern.findAll(text).toList()
     if (matches.size < 2) return listOf("" to text)
 
     val chapters = mutableListOf<Pair<String, String>>()
+    // Keep legacy source page numbers stable. New personal files can include
+    // a prologue or dedication before the first numbered heading.
+    if (includeFrontMatter) {
+        val intro = text.substring(0, matches.first().range.first).trim()
+        if (intro.isNotEmpty()) chapters += "卷首" to intro
+    }
     matches.forEachIndexed { index, match ->
         val start = match.range.first
         val end = if (index < matches.size - 1) matches[index + 1].range.first else text.length
@@ -2662,13 +1796,14 @@ internal fun paginateReaderText(
     style: TextStyle,
     textMeasurer: TextMeasurer,
     maxWidth: Int,
-    maxHeight: Int
+    maxHeight: Int,
+    includeFrontMatter: Boolean = false
 ): PaginationResult {
     val normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim()
     if (normalized.isBlank()) return PaginationResult(pages = emptyList())
     if (maxWidth <= 0 || maxHeight <= 0) return PaginationResult(pages = emptyList())
 
-    val chapters = splitIntoChapters(normalized)
+    val chapters = splitIntoChapters(normalized, includeFrontMatter)
     val allPages = mutableListOf<String>()
     val chapterInfos = mutableListOf<ReaderChapter>()
     chapters.forEach { (title, content) ->
@@ -2696,6 +1831,7 @@ data class PaginationResult(
 
 private data class PageCacheKey(
     val bookId: String,
+    val textHash: Int,
     val fontSize: Int,
     val lineSpacing: Int,
     val pageWidthPx: Int,

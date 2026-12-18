@@ -51,6 +51,10 @@ class BundledRankingRepository(
                     32 * 1024
                 )
             },
+            lookup = RankingLookup(
+                table = { appContext.assets.open("ranking/lookup.bin") },
+                rows = { appContext.assets.open(itemAsset.removeSuffix(".gz")) }
+            ),
             hasBundledPoster = { path -> runCatching { appContext.assets.open(path).use { } }.isSuccess }
         )
     }
@@ -88,7 +92,8 @@ class BundledRankingRepository(
 internal class RankingCatalog(
     indexJson: String,
     private val openRows: () -> BufferedReader,
-    private val hasBundledPoster: (String) -> Boolean = { false }
+    private val hasBundledPoster: (String) -> Boolean = { false },
+    private val lookup: RankingLookup? = null
 ) {
     private val root = JSONObject(indexJson)
     private val catalogVersion = root.optString("catalogVersion", "unknown")
@@ -120,20 +125,13 @@ internal class RankingCatalog(
         require(request.year == null || request.year in capabilities.normalizedYears()) { "unsupported year" }
         require(request.genre == null || request.genre in capabilities.normalizedGenres().map { it.id }) { "unsupported genre" }
 
-        val allEntries = collectMatchingRefs(request, now)
         val offset = bundledRankingOffset(request.cursor, catalogFingerprint)
-        require(offset <= allEntries.size) { "cursor is outside bundled ranking snapshot" }
-        val pageRefs = allEntries.drop(offset).take(request.limit)
-        val nextOffset = (offset + pageRefs.size).takeIf { it < allEntries.size }
-
-        val entries = readRows(pageRefs).mapIndexed { index, row ->
-            val item = JSONObject(row)
-            attachBundledPosterIfPresent(item)
-                .put("rank", offset + index + 1)
-                // Keep the exact confidence-weighted sort key beside the raw
-                // source score so the UI can explain why two visible numbers
-                // are intentionally different.
-                .put("rankingScore", pageRefs[index].score)
+        val page = lookup?.let { table ->
+            runCatching { table.page(catalogFingerprint, itemCount, request, offset) }.getOrNull()
+        } ?: streamedPage(request, now, offset)
+        val nextOffset = (offset + page.rows.size).takeIf { it < page.total }
+        val entries = page.rows.mapIndexed { index, item ->
+            attachBundledPosterIfPresent(item).put("rank", offset + index + 1)
         }
 
         val asOfMillis = minOf(
@@ -169,13 +167,22 @@ internal class RankingCatalog(
             .put("sourceStatuses", JSONArray(sourceStatuses.toString()))
             .put("items", JSONArray().also { array -> entries.forEach { array.put(it) } })
             .put("nextCursor", nextOffset?.let { bundledRankingCursor(it, catalogFingerprint) } ?: JSONObject.NULL)
-            .put("totalCount", allEntries.size)
+            .put("totalCount", page.total)
 
         metadataCoverage?.let { snapshotJson.put("metadataCoverage", JSONObject(it.toString())) }
 
         methodologyVersion?.let { snapshotJson.put("methodologyVersion", it) }
         identityMapVersion?.let { snapshotJson.put("identityMapVersion", it) }
         return parseRankingSnapshot(snapshotJson.toString(), now).getOrThrow()
+    }
+
+    private fun streamedPage(request: RankingRequest, now: Long, offset: Int): ChartPage {
+        val all = collectMatchingRefs(request, now)
+        require(offset <= all.size) { "cursor is outside bundled ranking snapshot" }
+        val refs = all.drop(offset).take(request.limit)
+        return ChartPage(readRows(refs).mapIndexed { index, row ->
+            JSONObject(row).put("rankingScore", refs[index].score)
+        }, all.size)
     }
 
     private fun matches(item: JSONObject, request: RankingRequest, now: Long): Boolean {

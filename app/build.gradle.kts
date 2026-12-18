@@ -11,7 +11,10 @@ val releaseSigningProperties = Properties().apply {
         file.inputStream().use(::load)
     }
 }
+apply(from = "ranking-index.gradle.kts")
+
 android {
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/campCatalog"))
     namespace = "com.lovelyreader"
     compileSdk = 35
 
@@ -19,8 +22,8 @@ android {
         applicationId = "com.lovelyreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 132
-        versionName = "0.9.45"
+        versionCode = 134
+        versionName = "0.10.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
