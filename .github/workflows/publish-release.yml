@@ -87,7 +87,6 @@ jobs:
           else
             printf '老婆的小营地 v%s\n' "$VERSION_NAME" > release-notes.md
           fi
-          printf '\nSHA-256: `%s`\n' "$SHA256" >> release-notes.md
           python3 - "$VERSION_NAME" "$VERSION_CODE" "$SHA256" <<'PY'
           import json
           import sys

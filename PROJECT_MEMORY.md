@@ -1,8 +1,10 @@
 # Project Memory
 
-## 2026-12-18 — v0.10.1+134 云端发布进行中
+## 2026-12-18 — v0.10.1+134 云端正式发布
 
-- 正在提交源码并准备发布标签，完成后在 docs/releases/v0.10.1.md 记录云端校验结果。
+- [云端发布](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.10.1%2B134) 为 Latest。[发布记录](docs/releases/v0.10.1.md)记录源码提交、标签、下载地址、摘要和限制。[完整核验](../artifacts/candidates/20261218-discovery-v0.10.1/public-release-verification.json)。
+- 0.9.45+132 隔离包直接升级至 134 保留书架、书签、阅读位置和追剧进度。0.9.45 实际读取 Latest 并弹出更新。公网完整 APK 的摘要与本机已验收正式包一致，签名沿用原证书。
+- 云端 Actions 成功，但自动构建未包含源码仓库外的 10 张启动图片。最终公开资产换成同一源码对应的本地签名包。后续云端构建需处理这些可选图片的来源。其他实体机、外站及投屏限制沿用本地记录。
 
 ## 2026-12-18 — v0.10.1+134 本地升级包
 - [交接与摘要](docs/releases/v0.10.1.md) · [回归证据和限制](../docs/ui/discovery-0.10.1/verification.md) · [构建](../artifacts/candidates/20261218-discovery-v0.10.1/README.md)。正式包 com.lovelyreader 沿用原证书，本地源码工作树与根目录 APK 已更新。未提交或推送、未建标签、未修改 GitHub Release 或公开更新清单。
