@@ -85,5 +85,8 @@ data class VideoDownloadTask(
     val directUrlHash: String,
     val systemDownloadId: Long? = null,
     val status: VideoDownloadStatus = VideoDownloadStatus.QUEUED,
-    val localUri: String? = null
+    val localUri: String? = null,
+    val titleName: String = "",
+    val episodeLabel: String = "",
+    val progress: Int? = null
 )

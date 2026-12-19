@@ -60,14 +60,14 @@ internal fun StarTheaterColors(content:@Composable ()->Unit) {
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit) = key(uri) {
+internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit,downloadName:String?=null) = key(uri) {
     val ctx=LocalContext.current
     val activity=ctx as? MainActivity
     val owner=LocalLifecycleOwner.current
     val prefs=LocalStars.current.prefs
     val id=remember(uri) { stableKey(uri.toString()) }
     val name by produceState("本机影片",uri){
-        value=withContext(Dispatchers.IO){runCatching { ctx.fileTitle(uri,"本机影片") }.getOrDefault("本机影片")}
+        value=downloadName ?: withContext(Dispatchers.IO){runCatching { ctx.fileTitle(uri,"本机影片") }.getOrDefault("本机影片")}
     }
     val start=remember { prefs.getLong("pos-"+id,0).coerceAtLeast(0) }
     var marks by remember {mutableStateOf(prefs.getStringSet("marks-"+id,emptySet()).orEmpty().mapNotNull{it.toLongOrNull()}.sorted())}
@@ -84,7 +84,9 @@ internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit) = key(uri) {
     fun checkpoint() {
         if (!ready || forget) return
         val at=if(player.playbackState==Player.STATE_ENDED)0L else player.currentPosition.coerceAtLeast(0L)
-        prefs.edit().putLong("pos-"+id,at).putString("last-clip",id).putString("clip-name",name).apply()
+        prefs.edit().putLong("pos-"+id,at).also {
+            if (downloadName == null) it.putString("last-clip",id).putString("clip-name",name)
+        }.apply()
     }
     fun save(list:List<Long>) {
         marks=list.distinct().sorted().take(100)
@@ -98,15 +100,24 @@ internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit) = key(uri) {
             override fun onPlaybackStateChanged(state:Int) {
                 if(state==Player.STATE_READY) {
                     length=player.duration.coerceAtLeast(0)
-                    if (!ready && start>0 && start<length) player.seekTo(start)
+                    if (!ready && length > 0L && start >= length) player.seekTo(0)
                     ready=true
+                }
+                // A shorter replacement at the same document URI can end before
+                // the saved position. Restart only during initial preparation.
+                if (state == Player.STATE_ENDED && !ready && start > 0 && player.duration in 1..start) {
+                    ready = true
+                    length = player.duration
+                    player.seekTo(0)
+                    return
                 }
                 if(state==Player.STATE_ENDED) checkpoint()
             }
             override fun onPlayerError(error:androidx.media3.common.PlaybackException){ failed=true }
         }
         player.addListener(listener)
-        player.setMediaItem(MediaItem.fromUri(uri))
+        // Give Media3 the saved start before buffering or writing the first checkpoint.
+        player.setMediaItem(MediaItem.fromUri(uri), start)
         player.prepare()
         player.playWhenReady=true
         onDispose {
@@ -168,12 +179,13 @@ internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit) = key(uri) {
         }
         Box(if(full) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height((width*9/16).coerceIn(185,320).dp)) {
             NativePlayerSurface(player, onFullscreen = { full = !full }, onCheckpoint = { checkpoint() },
-                modifier = Modifier.fillMaxSize(), immersive = full || dark)
+                modifier = Modifier.fillMaxSize(), immersive = full || dark, interactive = ready && !failed)
             if(failed || !ready) Box(Modifier.fillMaxSize().background(Color.Black.copy(.83f)),contentAlignment=Alignment.Center) {
                 if(failed) Column(horizontalAlignment=Alignment.CenterHorizontally) {
                     Word("这段影片暂时无法播放",16)
-                    Capsule("重新选择",Gold,Cinema,Icons.Outlined.FolderOpen,action=pick)
-                } else CircularProgressIndicator(color=Gold)
+                    Capsule(if(downloadName==null)"重新选择" else "返回下载列表",Gold,Cinema,Icons.Outlined.FolderOpen,action=pick)
+                } else com.lovelyreader.ui.video.PlayerStandby(
+                    com.lovelyreader.ui.video.DramaPlaybackUiState(titleName=name), "正在打开本地影片…", lastWatchedMs = start)
             }
         }
         if(shown) LazyColumn(Modifier.fillMaxWidth().weight(1f).padding(horizontal=16.dp),contentPadding=PaddingValues(bottom=24.dp)) {
@@ -197,7 +209,7 @@ internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit) = key(uri) {
                         repeat(6){ i ->
                             val pos=length*i/6
                             Box(Modifier.weight(1f).height(52.dp).clip(RoundedCornerShape(7.dp))
-                                .background(Cloud.copy(.10f)).clickable {player.seekTo(pos);checkpoint()}) {
+                                .background(Cloud.copy(.10f)).campClick("跳到 ${starClock(pos)}") {player.seekTo(pos);checkpoint()}) {
                                 frames[i]?.let { Image(it,null,Modifier.fillMaxSize(),contentScale=ContentScale.Crop) }
                                 Word(starClock(pos),10,Cloud,Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(.62f)),center=true)
                             }
@@ -206,23 +218,23 @@ internal fun StarMovie(uri:Uri,close:()->Unit,pick:()->Unit) = key(uri) {
                     if(frames.any{it==null}) TextButton(onClick={again++}) { Word("重新提取缺失画面",12,Gold) }
                 }
                 Section("时间标记","换一部",action=pick)
-                if(marks.isEmpty()) Word("按住画面临时加速，松手恢复原速",14,Mist)
+                if(marks.isEmpty()) Word("横拖画面预览时间，松手跳转。双击两侧跳转 10 秒，双击中间暂停或播放。长按临时加速。",14,Mist,lines=4)
             }
             items(marks) { mark ->
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    Word(starClock(mark),17,Gold,Modifier.weight(1f).clickable {player.pause();player.seekTo(mark);checkpoint()}.padding(vertical=14.dp))
+                    Word(starClock(mark),17,Gold,Modifier.weight(1f).campClick {player.pause();player.seekTo(mark);checkpoint()}.padding(vertical=14.dp))
                     Orb(Icons.Outlined.Close,"删除时间标记"){ save(marks-mark) }
                 }
             }
             item { TextButton(onClick={clear=true}){Word("清除这部影片的播放记录",13,Mist)} }
         }
     }
-    if(clear) AlertDialog(onDismissRequest={clear=false},title={Text("清除进度和时间标记？")},
+    if(clear) AlertDialog(containerColor=Wine,titleContentColor=Cloud,textContentColor=Mist,onDismissRequest={clear=false},title={Text("清除进度和时间标记？")},
         confirmButton={TextButton(onClick={
             forget=true
             val change=prefs.edit().remove("pos-"+id).remove("marks-"+id)
             if(prefs.getString("last-clip",null)==id) change.remove("last-clip").remove("clip-name")
             change.apply()
             close()
-        }){Text("清除")}},dismissButton={TextButton(onClick={clear=false}){Text("取消")}})
+        }){Word("清除",15,Gold)}},dismissButton={TextButton(onClick={clear=false}){Word("取消",15,Cloud)}})
 }

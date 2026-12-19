@@ -77,7 +77,9 @@ data class ReadingProgress(
     val chapterUrl: String,
     val percent: Int,
     val lastReadIndex: Int = 0,
-    val lastReadOffset: Int = 0
+    val lastReadOffset: Int = 0,
+    // Number of non-whitespace UTF-16 units before the last page. Absent on legacy bookmarks.
+    val textOffset: Int? = null
 )
 
 data class Bookmark(

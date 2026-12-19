@@ -13,7 +13,7 @@ import com.lovelyreader.domain.SourceHealth
 import java.net.URI
 
 class QisuwangSource(
-    private val http: HttpTextClient = HttpTextClient(),
+    private val http: HttpTextClient = HttpTextClient(connectTimeoutMillis=8_000,readTimeoutMillis=15_000,closeConnectionOnCancellation=true),
     private val discoveryHttp: HttpTextClient = HttpTextClient(
         connectTimeoutMillis = 6_000,
         readTimeoutMillis = 8_000
@@ -30,26 +30,39 @@ class QisuwangSource(
     )
 
     private val safety = SourceSafety(baseUrl = baseUrl)
+    // Preserve the logical URLs already stored by earlier releases. Only this adapter
+    // translates the old host to its verified permanent HTTPS destination.
+    private val endpoint = "https://m.qishu77.cc"
+    private val transportSafety = SourceSafety(endpoint)
+    internal fun transportUrl(logical: String): String {
+        val path = URI(safety.requireAllowed(logical))
+        require(path.userInfo == null && path.port in listOf(-1,443))
+        return transportSafety.requireAllowed(endpoint + path.rawPath.orEmpty() +
+            (path.rawQuery?.let { "?$it" } ?: ""))
+    }
+    private suspend fun readPage(logical: String, client: HttpTextClient = http): String =
+        client.get(transportUrl(logical), transportSafety)
+
     private val discoveryAllPaths = listOf("/yanqing/", "/dushi/", "/xuanhuan/", "/xiuzhen/", "/lishi/", "/wangyou/", "/tongren/")
-    private val listPaths = listOf("/yanqing/", "/hot/", "/recommendall/", "/new/")
+    private val listPaths = listOf("/", "/yanqing/", "/hot/", "/recommendall/", "/new/")
     private val downloadHosts = setOf("down.qishu99.cc", "txt.qishu77.com")
 
-    override suspend fun search(query: String): List<SearchResult> = searchWithProgress(query) {}
+    override suspend fun search(query: String): List<SearchResult> = availableMatches(query)
 
     override suspend fun searchWithProgress(
         query: String, onMatches: (List<SearchResult>) -> Unit
     ): List<SearchResult> = searchIndexPages(query, listPaths, onMatches) { path ->
-        parseListPage(http.get("$baseUrl$path", safety))
+        parseListPage(readPage("$baseUrl$path"))
     }
 
     override suspend fun getBookDetail(bookUrl: String): BookDetail? {
         val allowedUrl = safety.requireAllowed(bookUrl)
-        return parseBookDetail(allowedUrl, http.get(allowedUrl, safety))
+        return parseBookDetail(allowedUrl, readPage(allowedUrl))
     }
 
     override suspend fun getChapterList(bookUrl: String): List<Chapter> {
         val allowedUrl = safety.requireAllowed(bookUrl)
-        val detailHtml = http.get(allowedUrl, safety)
+        val detailHtml = readPage(allowedUrl)
         val downloadPage = parseDownloadPageUrl(detailHtml) ?: return emptyList()
         return listOf(Chapter(title = "全文TXT", url = downloadPage, order = 0))
     }
@@ -62,31 +75,23 @@ class QisuwangSource(
         onProgress: suspend (readBytes: Long, totalBytes: Long?) -> Unit
     ): ChapterContent? {
         val downloadPage = safety.requireAllowed(chapterUrl)
-        val html = http.get(downloadPage, safety)
+        val html = readPage(downloadPage)
         val options = parseDownloadOptions(html).filter { it.allowed }
         if (options.isEmpty()) return null
         val title = HtmlTools.firstMatch(html, "<h1[^>]*class=\"[^\"]*title[^\"]*\"[^>]*>([\\s\\S]*?)</h1>")
             ?.let(HtmlTools::stripTags)
             ?: HtmlTools.firstMatch(html, "<meta[^>]+property=\"og:title\"[^>]+content=\"([^\"]+)\"")
             ?: "全文TXT"
-        for (option in options) {
-            val text = http.getWithProgress(option.url, referer = downloadPage, onProgress = onProgress).trim()
-                .takeIf(SourceContentGuard::isReadableNovelText)
-                ?: continue
-            return ChapterContent(
-                title = title,
-                url = option.url,
-                content = text
-            )
+        return readTxtMirrors(title,options) { url ->
+            http.getWithProgress(url,referer=transportUrl(downloadPage),onProgress=onProgress)
         }
-        return null
     }
 
     override suspend fun getDownloadOptions(bookUrl: String): List<DownloadOption> {
         val allowedUrl = safety.requireAllowed(bookUrl)
-        val detailHtml = http.get(allowedUrl, safety)
+        val detailHtml = readPage(allowedUrl)
         val downloadPage = parseDownloadPageUrl(detailHtml) ?: return emptyList()
-        return parseDownloadOptions(http.get(downloadPage, safety))
+        return parseDownloadOptions(readPage(downloadPage))
     }
 
     override suspend fun healthCheck(): SourceHealth {
@@ -101,11 +106,11 @@ class QisuwangSource(
             RankingPeriod.YEAR -> "/recommendall/"
             RankingPeriod.TOTAL -> "/all/"
         }
-        return parseListPage(http.get("$baseUrl$path", safety)).take(30)
+        return parseListPage(readPage("$baseUrl$path")).take(30)
     }
 
-    override suspend fun homepageFeatured(): CategoryBrowseResult = safeCategoryBrowse(10_000) {
-        parseHomepagePage(discoveryHttp.get("$baseUrl/", safety))
+    override suspend fun homepageFeatured(): CategoryBrowseResult = safeCategoryBrowse(32_000) {
+        parseHomepagePage(readPage("$baseUrl/",discoveryHttp))
     }
 
     override suspend fun categoryBrowse(category: String, page: Int): CategoryBrowseResult {
@@ -198,7 +203,7 @@ class QisuwangSource(
     }
 
     private suspend fun fetchCategoryPage(url: String, page: Int): CategoryBrowseResult =
-        safeCategoryBrowse(10_000) { parseCategoryListPage(discoveryHttp.get(url, safety), page) }
+        safeCategoryBrowse(32_000) { parseCategoryListPage(readPage(url,discoveryHttp), page) }
 
     private fun sourcePage(category: String, page: Int): Int = if (category == "全部") 1 else page.coerceAtLeast(1)
 

@@ -22,13 +22,51 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
         contentPersistence.saveOfflineChapters(snapshot.offlineChapters)
         contentPersistence.savePartialChapters(snapshot.partialChapters)
 
+        saveMetadata(snapshot)
+    }
+
+    override suspend fun saveReadingState(snapshot: LibrarySnapshot) = persistenceMutex.withLock {
+        withContext(Dispatchers.IO) {
+            // A page turn cannot modify a concurrent worker's chapter list or files.
+            val state = codec.encode(snapshot.copy(books = emptyList(), offlineChapters = emptyList(),
+                partialChapters = emptyList()))
+            preferences.edit()
+                .putString("progress", state.progress)
+                .putString("bookmarks", state.bookmarks)
+                .putString("seenTitles", state.seenTitles)
+                .putString("seenBookIdentities", state.seenBookIdentities)
+                .putString("readerFontSize", state.readerFontSize)
+                .putString("readerLineSpacing", state.readerLineSpacing)
+                .putString("readerNightMode", state.readerNightMode)
+                .putString("appTheme", state.appTheme)
+                .apply()
+        }
+    }
+
+    override suspend fun importBooks(local: LibrarySnapshot, incoming: LibrarySnapshot): LibrarySnapshot =
+        persistenceMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val disk = loadInternal()
+                val current = if (disk == null) local else planBackup(local, disk).merged
+                val merged = planBackup(current, incoming).merged
+                val existing = current.offlineChapters.mapTo(hashSetOf()) { it.bookId }
+                val partial = current.partialChapters.mapTo(hashSetOf()) { it.bookId }
+                // Stage additions only. On failure the existing files and their index stay readable.
+                contentPersistence.saveOfflineChapters(merged.offlineChapters.filterNot { it.bookId in existing }, false)
+                contentPersistence.savePartialChapters(merged.partialChapters.filterNot { it.bookId in partial }, false)
+                saveMetadata(merged, commit = true)
+                merged
+            }
+        }
+
+    private fun saveMetadata(snapshot: LibrarySnapshot, commit: Boolean = false) {
         val encoded = codec.encode(
             snapshot.copy(
                 offlineChapters = snapshot.offlineChapters.map { it.copy(content = "") },
                 partialChapters = snapshot.partialChapters.map { it.copy(content = "") }
             )
         )
-        preferences.edit()
+        val edit = preferences.edit()
             .putString("books", encoded.books)
             .putString("progress", encoded.progress)
             .putString("bookmarks", encoded.bookmarks)
@@ -41,14 +79,16 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
             .putString("readerLineSpacing", encoded.readerLineSpacing)
             .putString("readerNightMode", encoded.readerNightMode)
             .putString("appTheme", encoded.appTheme)
-            .apply()
+        if (commit) check(edit.commit()) { "无法保存书架，请检查可用空间" } else edit.apply()
     }
 
-    override suspend fun load(): LibrarySnapshot? = loadInternal()
+    override suspend fun load(): LibrarySnapshot? = persistenceMutex.withLock { loadInternal() }
 
-    private suspend fun loadInternal(): LibrarySnapshot? = withContext(Dispatchers.IO) {
-        if (!preferences.contains("books")) return@withContext null
-        val meta = codec.decode(
+    override suspend fun loadBook(id: String) = persistenceMutex.withLock { loadInternal(id) }
+
+    private fun metadata(): LibrarySnapshot? {
+        if (!preferences.contains("books")) return null
+        return codec.decode(
             EncodedLibrarySnapshot(
                 books = preferences.getString("books", "").orEmpty(),
                 progress = preferences.getString("progress", "").orEmpty(),
@@ -64,10 +104,38 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
                 appTheme = preferences.getString("appTheme", null) ?: AppTheme.Warm.name
             )
         )
+    }
+
+    private suspend fun loadInternal(id:String? = null): LibrarySnapshot? = withContext(Dispatchers.IO) {
+        val meta = metadata() ?: return@withContext null
         meta.copy(
-            offlineChapters = contentPersistence.loadOfflineChapters(meta.offlineChapters),
-            partialChapters = contentPersistence.loadPartialChapters(meta.partialChapters)
+            offlineChapters = contentPersistence.loadOfflineChapters(meta.offlineChapters.filter { id == null || it.bookId == id }),
+            partialChapters = contentPersistence.loadPartialChapters(meta.partialChapters.filter { id == null || it.bookId == id })
         )
+    }
+
+    // Shelf changes own neither other downloads nor other books' files. Keep any
+    // just-completed worker index even when its UI observer has not run yet.
+    override suspend fun saveShelfEntry(snapshot: LibrarySnapshot, id: String) = persistenceMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val disk = metadata()
+            if (disk == null) return@withContext saveInternal(snapshot)
+            val book = snapshot.books.find { it.id == id }
+            val replacingText = book != null && LOCAL_TXT in book.sourceIds
+            val keep = book != null && !replacingText
+            val additions = if (replacingText) snapshot.offlineChapters.filter { it.bookId == id } else emptyList()
+            contentPersistence.saveOfflineChapters(additions, prune=false)
+            val saved = disk.books.associateBy { it.id }
+            val merged = snapshot.copy(
+                books = snapshot.books.map { item ->
+                    if (item.id == id) item else saved[item.id] ?: item
+                },
+                offlineChapters = disk.offlineChapters.filter { keep || it.bookId != id } + additions,
+                partialChapters = disk.partialChapters.filter { keep || it.bookId != id }
+            )
+            saveMetadata(merged, commit=true)
+            if (book == null) contentPersistence.removeBook(id,offline=true,partial=true)
+        }
     }
 
     /**
@@ -76,25 +144,32 @@ class AndroidLibraryPersistence(context: Context) : LibraryPersistence {
      * newer shelf, reading-position, or settings changes made by the user.
      */
     suspend fun mergeDownloadSnapshot(bookId: String, downloadSnapshot: LibrarySnapshot) {
-        persistenceMutex.withLock {
-            val latest = loadInternal()
-            if (latest == null) {
-                saveInternal(downloadSnapshot)
-                return@withLock
+        withContext(Dispatchers.IO) {
+            persistenceMutex.withLock {
+                val latest = metadata()
+                if (latest == null) {
+                    saveInternal(downloadSnapshot)
+                    return@withLock
+                }
+                // A user may delete the book while the worker is still finishing
+                // a network request. Do not resurrect a deleted shelf entry.
+                if (latest.books.none { it.id == bookId }) return@withLock
+                val downloadedBook = downloadSnapshot.books.firstOrNull { it.id == bookId } ?: return@withLock
+                val merged = latest.copy(
+                    books = latest.books.map { if (it.id == bookId) downloadedBook else it },
+                    progress = mergedDownloadPosition(bookId, latest.progress, downloadSnapshot.progress),
+                    offlineChapters = latest.offlineChapters.filterNot { it.bookId == bookId } +
+                        downloadSnapshot.offlineChapters.filter { it.bookId == bookId },
+                    partialChapters = latest.partialChapters.filterNot { it.bookId == bookId } +
+                        downloadSnapshot.partialChapters.filter { it.bookId == bookId }
+                )
+                val ready = merged.offlineChapters.filter { it.bookId == bookId }
+                val partial = merged.partialChapters.filter { it.bookId == bookId }
+                contentPersistence.saveOfflineChapters(ready, prune=false)
+                contentPersistence.savePartialChapters(partial, prune=false)
+                saveMetadata(merged, commit=true)
+                contentPersistence.removeBook(bookId,offline=ready.isEmpty(),partial=partial.isEmpty())
             }
-            // A user may delete the book while the worker is still finishing
-            // a network request. Do not resurrect a deleted shelf entry.
-            if (latest.books.none { it.id == bookId }) return@withLock
-            val downloadedBook = downloadSnapshot.books.firstOrNull { it.id == bookId }
-            val merged = latest.copy(
-                books = latest.books.filterNot { it.id == bookId } + listOfNotNull(downloadedBook),
-                progress = mergedDownloadPosition(bookId, latest.progress, downloadSnapshot.progress),
-                offlineChapters = latest.offlineChapters.filterNot { it.bookId == bookId } +
-                    downloadSnapshot.offlineChapters.filter { it.bookId == bookId },
-                partialChapters = latest.partialChapters.filterNot { it.bookId == bookId } +
-                    downloadSnapshot.partialChapters.filter { it.bookId == bookId }
-            )
-            saveInternal(merged)
         }
     }
 }

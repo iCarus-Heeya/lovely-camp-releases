@@ -20,7 +20,6 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
@@ -53,8 +52,12 @@ internal fun Word(value: String, size: Int, color: Color = Cloud, modifier: Modi
 }
 
 @Composable
-internal fun Orb(icon: ImageVector, title: String, tint: Color = Cloud, action: () -> Unit) {
-    Box(Modifier.size(42.dp).clip(CircleShape).clickable(onClick = action).padding(3.dp)
+internal fun Orb(icon: ImageVector, title: String, tint: Color = Cloud, action: () -> Unit) =
+    StepOrb(icon,title,tint,true,action)
+
+@Composable
+internal fun StepOrb(icon: ImageVector, title: String, tint: Color, enabled: Boolean, action: () -> Unit) {
+    Box(Modifier.size(48.dp).clip(CircleShape).campClick(enabled=enabled,action = action).padding(6.dp)
         .background(tint.copy(.08f), CircleShape).border(.8.dp, tint.copy(.23f), CircleShape),
         contentAlignment = Alignment.Center) { Icon(icon, title, Modifier.size(20.dp), tint = tint) }
 }
@@ -62,15 +65,15 @@ internal fun Orb(icon: ImageVector, title: String, tint: Color = Cloud, action: 
 @Composable
 internal fun Capsule(title: String, accent: Color, ink: Color, icon: ImageVector? = null,
                      modifier: Modifier = Modifier, action: () -> Unit) {
-    Row(modifier.heightIn(min = 42.dp).clip(CircleShape).background(accent)
-        .border(.7.dp, ink.copy(.16f), CircleShape).clickable(onClick = action)
+    Row(modifier.heightIn(min = 48.dp).clip(CircleShape).background(accent)
+        .border(.7.dp, ink.copy(.16f), CircleShape).campClick(action = action)
         .padding(horizontal = 14.dp, vertical = 9.dp), horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) {
             Icon(icon, null, Modifier.size(17.dp), tint = ink)
             Spacer(Modifier.width(5.dp))
         }
-        Word(title, 14, ink, bold = true)
+        Word(title, 14, ink, lines=2, bold = true,center=true)
     }
 }
 
@@ -86,55 +89,151 @@ internal fun Section(title: String, actionText: String, foreground: Color = Clou
     }
 }
 
-private val hues = listOf(0xFF24534D,0xFF233D62,0xFF7B433C,0xFF472E48,0xFF285574,0xFF785536).map { Color(it) }
+private val hues = listOf(0xFF174C45,0xFF162D56,0xFF803733,0xFF533859,0xFF1C547A,0xFF674027,
+    0xFF214B65,0xFF753D52,0xFF095C61,0xFF473269,0xFF714728,0xFF33492A).map { Color(it) }
 
 // Spine, foil stamping and mountain contours are drawn from the actual work's identity.
 @Composable
-internal fun Foil(name: String, by: String = "", variant: Int = -1, poster: Boolean = false,
+internal fun Foil(name: String, by: String = "", variant: Int = -1,
                   modifier: Modifier = Modifier, title: Boolean = true) {
-    val seed = remember(name,by,poster) { (name + "|" + by + "|" + poster).hashCode().and(Int.MAX_VALUE) }
-    val pattern = if (variant in 0..5) variant else seed % 6
-    val hue = hues[pattern]
-    val phase = (seed % 57) / 73f
+    val design = remember(name,by,variant) { jacketDesign(name,by,variant) }
+    val pattern = design.pattern
+    val hue = hues[design.palette]
+    val phase = design.phase
     BoxWithConstraints(modifier.background(Brush.linearGradient(listOf(hue, hue.copy(alpha = .9f).compositeOver(Brass), Color(0xFF101A2B))))) {
-        Canvas(Modifier.matchParentSize()) {
+        // Cache the cover paths at the displayed size.
+        Box(Modifier.matchParentSize().drawWithCache {
             val w = size.width
             val h = size.height
-            val line = Brass.copy(.65f)
-            val moon = Offset(w * (.25f + phase * .6f), h * if (poster) .3f else .61f)
-            drawCircle(Brush.radialGradient(listOf(Gold.copy(.44f),Color.Transparent), moon,w*.32f),w*.32f,moon)
-            drawCircle(Gold, w*.055f,moon)
-            repeat(38) { i ->
-                val x = (.5f + .48f * sin(seed % 77 + i * 2.541f)) * w
-                val y = (.35f + .32f * sin(i * 17.32f + phase)) * h
-                drawCircle(Gold.copy(.58f),w*.0027f,Offset(x,y))
-            }
-            repeat(18) { i ->
-                val d = i/17f
-                val path = Path()
-                for (x in 0..80) {
-                    val u = x/80f
-                    val base = if (poster) .47f else .7f
-                    val y = when(pattern % 3) {
-                        0 -> .052f*sin(7f*u+phase+d*2f) + .03f*cos(14f*u+d)
-                        1 -> .1f*cos(8f*u+phase) + .024f*sin(16f*u+d*3)
-                        else -> -.16f*abs(sin(5f*u+d+phase)) + .013f*cos(21f*u)
+            val unit = min(w,h*.86f)
+            val x = w * .50f
+            val y = h * .69f
+            val ink = Color(0xFF091626)
+            val gold = Color(0xFFFAD497)
+            val line = max(.8f,unit*.004f)
+            val radius = unit * .315f
+            fun point(u:Float,v:Float) = Offset(x+u*unit,y+v*unit)
+            val wash=Brush.radialGradient(listOf(gold.copy(.27f),Color.Transparent),point(.09f,-.03f),unit*.55f)
+            val stars = List(44) { i -> Offset((.5f+.47f*sin(i*11.38f+phase))*w,(.5f+.45f*cos(i*2.44f+phase))*h) }
+            val paths=List(when(pattern) { 2 -> 6; 4 -> 9; else -> 0 }) { i ->
+                Path().apply {
+                    moveTo(0f,h)
+                    for (n in 0..64) {
+                        val u=n/64f
+                        val dy=if (pattern==4) .022f*sin(7*u+phase*4+i*.48f)+.013f*cos(23*u+i*.31f)
+                            else .10f*sin(5*u+phase*5+i*.77f)+.038f*cos(15*u+i*.15f)+.012f*sin(37*u)
+                        lineTo(w*u,y+unit*(dy-.024f+.045f*i))
                     }
-                    val yy = (base + .32f*d + y)*h
-                    if(x == 0) path.moveTo(0f,yy) else path.lineTo(u*w,yy)
+                    lineTo(w,h); close()
                 }
-                drawPath(path, line.copy(.77f-.52f*d), style = Stroke(max(1f,w*.0025f)))
             }
-            if (!poster) {
-                drawRect(line,Offset(.075f*w,.036f*h),Size(.876f*w,.927f*h),style=Stroke(1.6f))
-                drawRect(line.copy(.35f),Offset(.10f*w,.05f*h),Size(.825f*w,.897f*h),style=Stroke(1f))
+            val foliage = List(if(pattern==0)14 else 0) { i ->
+                val z=(i%7)/7f
+                val side=if (i<7) 1f else -1f
+                val u=side*(.025f+z*.125f)
+                val v=.33f-z*.57f
+                val length=side*(.11f+.13f*sin(z*3))
+                Path().apply {
+                    moveTo(point(u,v).x,point(u,v).y)
+                    val a=point(u+length*.4f,v-.15f)
+                    val b=point(u+length,v-.11f+.09f*z)
+                    quadraticTo(a.x,a.y,b.x,b.y)
+                    val c=point(u+length*.37f,v-.07f+.04f*z)
+                    quadraticTo(c.x,c.y,point(u,v).x,point(u,v).y)
+                }
             }
-        }
+            onDrawBehind {
+                drawRect(wash)
+                stars.forEachIndexed { i,pos -> drawCircle(gold.copy(if(i%3==0).65f else .29f),unit*(.002f+.0007f*(i%4)),pos) }
+                val center=point(0f,0f)
+                when(pattern) {
+                    0 -> {
+                        drawCircle(gold.copy(.25f),radius,center,style=Stroke(line))
+                        drawCircle(gold.copy(.36f),radius*.91f,center)
+                        foliage.forEachIndexed { i,leaf ->
+                            drawPath(leaf,if(i<7) hue else ink.copy(.8f))
+                            drawPath(leaf,gold.copy(.63f),style=Stroke(line*.64f))
+                        }
+                        for(s in listOf(-1f,1f)) drawLine(ink,point(s*.022f,.36f),point(s*.156f,-.26f),line*1.3f)
+                    }
+                    1 -> {
+                        for (i in 1..5) drawCircle(gold.copy(.55f),radius*i/5,center,style=Stroke(line*.75f))
+                        repeat(48) { i ->
+                            val t=i*PI.toFloat()/24
+                            val vec=Offset(cos(t),sin(t))
+                            drawLine(gold.copy(.73f),center+vec*(radius*1.02f),
+                                center+vec*(radius*(if(i%6==0)1.22f else 1.08f)),line)
+                        }
+                        repeat(4) { i ->
+                            val t=phase*4+i*2.4f
+                            drawCircle(gold,unit*(.018f+.004f*i),center+Offset(sin(t),cos(t))*(radius*(i+2)/5))
+                        }
+                        drawCircle(gold,radius*.18f,center)
+                        drawLine(gold.copy(.76f),point(-.39f,.17f),point(.39f,-.17f),line)
+                    }
+                    2 -> {
+                        drawCircle(gold,radius*.7f,point(.11f,-.11f))
+                        paths.forEachIndexed { i,path ->
+                            drawPath(path,lerp(Color(0xFFDE8A61),ink,.19f+i*.155f))
+                            drawPath(path,gold.copy(.44f),style=Stroke(line*.7f))
+                        }
+                    }
+                    3 -> {
+                        repeat(13) { i ->
+                            val off=(i-6)*.044f
+                            val ht=.14f+abs(cos(phase*2+i*1.1f))*.28f
+                            drawRect(ink.copy(.83f),point(off,.23f-ht),Size(unit*.039f,unit*ht))
+                            drawLine(gold,point(off,.23f-ht),point(off,.23f),line)
+                            repeat(3) { j ->
+                                drawLine(gold.copy(.7f),point(off,.25f-ht+j*.028f),point(off+.028f,.25f-ht+j*.028f),line)
+                            }
+                        }
+                        repeat(4) { i ->
+                            val d=.3f+i*.023f
+                            drawArc(gold.copy(.76f),180f,180f,false,point(-d,-d),Size(unit*d*2,unit*d*2),style=Stroke(line))
+                        }
+                        drawLine(gold,point(-.39f,.23f),point(.39f,.23f),line*1.8f)
+                    }
+                    4 -> {
+                        drawCircle(gold,radius*.41f,point(-.12f,-.105f))
+                        drawLine(gold,point(.205f,-.2f),point(.205f,.12f),unit*.033f)
+                        drawLine(ink,point(.18f,-.196f),point(.23f,-.196f),line*3)
+                        drawCircle(gold,unit*.024f,point(.205f,-.234f))
+                        repeat(5) { i -> drawLine(gold.copy(.22f),point(.19f,-.23f),point(-.4f,-.23f-.014f*i),line) }
+                        paths.forEachIndexed { i,path ->
+                            drawPath(path,lerp(Color(0xFF31748A),ink,i*.112f))
+                            drawPath(path,Cloud.copy(.7f-i*.058f),style=Stroke(line))
+                        }
+                    }
+                    else -> {
+                        repeat(32) { i ->
+                            val angle=i*PI.toFloat()/16
+                            val dir=Offset(cos(angle),sin(angle))
+                            drawLine(gold.copy(.83f),center+dir*(unit*.12f),center+dir*(unit*(if(i%2==0).34f else .24f)),line)
+                        }
+                        repeat(3) { i ->
+                            val v=.21f+.075f*i
+                            val p=Path().apply {
+                                listOf(point(0f,-v),point(v,0f),point(0f,v),point(-v,0f)).forEachIndexed { k,c ->
+                                    if(k==0) moveTo(c.x,c.y) else lineTo(c.x,c.y)
+                                }
+                                close()
+                            }
+                            drawPath(p,gold,style=Stroke(line))
+                        }
+                        drawCircle(gold,unit*.1f,center)
+                        drawCircle(hue,unit*.088f,point(.046f,-.028f))
+                    }
+                }
+                drawRect(gold.copy(.64f),Offset(.075f*w,.036f*h),Size(.876f*w,.927f*h),style=Stroke(line))
+                drawRect(gold.copy(.28f),Offset(.10f*w,.05f*h),Size(.825f*w,.897f*h),style=Stroke(line*.65f))
+            }
+        })
         val coverWidth = maxWidth
         // Treat the foil lettering as part of the artwork. The accessible book
         // title below the cover still follows the system's font scale.
         val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
-        if (title) Column(Modifier.fillMaxWidth().align(if(poster) Alignment.BottomCenter else Alignment.TopCenter)
+        if (title) Column(Modifier.fillMaxWidth().align(Alignment.TopCenter)
                 .padding(horizontal = maxWidth*.12f, vertical = maxWidth*.16f),horizontalAlignment = Alignment.CenterHorizontally) {
             val font = (coverWidth.value * (if(name.length>8) .114f else if(name.length>4) .136f else .153f)).coerceIn(8f,26f) / scale
             Text(name, fontFamily = StarBody, fontSize = font.sp, lineHeight = (font*1.28f).sp,
@@ -150,10 +249,26 @@ internal fun Foil(name: String, by: String = "", variant: Int = -1, poster: Bool
 }
 
 @Composable
-internal fun Binding(book: Book, modifier: Modifier, override: Int? = null) {
+internal fun Binding(book: Book, modifier: Modifier, override: Int? = null, flatShadow:Boolean=false) {
     val prefs = LocalStars.current
     val style = override ?: prefs.style(book)
-    Box(modifier.shadow(8.dp,RoundedCornerShape(4.dp)).clip(RoundedCornerShape(4.dp)).background(Rice)) {
+    val corners=RoundedCornerShape(4.dp)
+    // A soft contact shadow under the book avoids a separate elevated layer for every grid tile.
+    val cover=if(flatShadow) modifier.drawWithCache {
+        val layers=List(8) { i ->
+            val spread=(i+1).dp.toPx()
+            val offset=Offset(-spread,3.dp.toPx()-spread*.76f)
+            val span=Size(size.width+2*spread,size.height+1.52f*spread)
+            val radius=CornerRadius(4.dp.toPx()+spread)
+            Triple(offset,span,radius)
+        }
+        onDrawBehind {
+            layers.forEachIndexed { i,(offset,span,radius) ->
+                drawRoundRect(Color(0xFF372B1A).copy((8-i)*.006f),offset,span,radius)
+            }
+        }
+    }.clip(corners) else modifier.shadow(8.dp,corners,clip=true)
+    Box(cover.background(Rice)) {
         when {
             style == 6 -> PersonalJacket(book, prefs)
             style < 0 && !book.coverUrl.isNullOrBlank() -> BookCoverImage(book.coverUrl, book.title,book.author,Modifier.fillMaxSize())
@@ -168,19 +283,20 @@ internal fun Binding(book: Book, modifier: Modifier, override: Int? = null) {
 @Composable
 internal fun ShowArt(show: StarShow, modifier: Modifier, hero: Boolean = false) {
     Box(modifier.clip(RoundedCornerShape(if (hero) 0.dp else 10.dp))) {
-        if (show.art.isNullOrBlank()) Foil(show.name,poster=true,modifier=Modifier.fillMaxSize(),title=!hero)
-        else key(show.art,show.name) { DramaPoster(show.art,show.name,Modifier.fillMaxSize()) }
+        key(show.art,show.name) {
+            DramaPoster(show.art, show.name, Modifier.fillMaxSize(), hero = hero)
+        }
     }
 }
 
 @Composable
 internal fun NightScene(scene: Int, modifier: Modifier, animated: Boolean = true) {
-    val art = listOf(R.drawable.star_whale,R.drawable.star_sun,R.drawable.star_camp)[scene.coerceIn(0,2)]
-    val still = LocalStars.current.still || !animated
+    val art = sceneArt(scene)
+    val still = LocalStill.current || !animated
     Box(modifier) {
-        Crossfade(art,modifier=Modifier.fillMaxSize(),animationSpec=tween(if (still) 0 else 640),label="营地昼夜") { image ->
+        Crossfade(art,modifier=Modifier.fillMaxSize(),animationSpec=tween(if (still) 0 else 540),label="营地昼夜") { image ->
             val whale = animated && image == R.drawable.star_whale
-            Image(painterResource(image),null,contentScale=if (whale) ContentScale.FillBounds else ContentScale.Crop,
+            SceneryImage(image,contentScale=if (whale) ContentScale.FillBounds else ContentScale.Crop,
                 modifier=Modifier.fillMaxSize().padding(top=if (whale) 32.dp else 0.dp))
         }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(

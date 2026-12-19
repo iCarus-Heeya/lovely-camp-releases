@@ -75,7 +75,7 @@ class LibrarySnapshotCodec {
             progress.percent.toString(),
             progress.lastReadIndex.toString(),
             progress.lastReadOffset.toString()
-        ).joinToString("|", transform = ::escape)
+        ).joinToString("|", transform = ::escape) + (progress.textOffset?.let { "|$it" } ?: "")
     }
 
     private fun decodeProgress(line: String): ReadingProgress? {
@@ -86,7 +86,8 @@ class LibrarySnapshotCodec {
             chapterUrl = parts[1],
             percent = parts[2].toIntOrNull() ?: 0,
             lastReadIndex = parts.getOrNull(3)?.toIntOrNull() ?: 0,
-            lastReadOffset = parts.getOrNull(4)?.toIntOrNull() ?: 0
+            lastReadOffset = parts.getOrNull(4)?.toIntOrNull() ?: 0,
+            textOffset = parts.getOrNull(5)?.toIntOrNull()?.takeIf { it >= 0 }
         )
     }
 
@@ -120,12 +121,15 @@ class LibrarySnapshotCodec {
         return OfflineChapter(parts[0], parts[1], parts[2], parts[3])
     }
 
-    private fun String.linesNotBlank(): List<String> = lines().filter { it.isNotBlank() }
+    // The writer joins records with LF only. Old exports still contain
+    // literal CR from Windows line endings inside a chapter or a bookmark.
+    private fun String.linesNotBlank(): List<String> = split('\n').filter { it.isNotBlank() }
 
     private fun escape(value: String): String {
         return value
             .replace("\\", "\\\\")
             .replace("|", "\\p")
+            .replace("\r", "\\r")
             .replace("\n", "\\n")
     }
 
@@ -140,6 +144,7 @@ class LibrarySnapshotCodec {
                         when (char) {
                             'p' -> '|'
                             'n' -> '\n'
+                            'r' -> '\r'
                             else -> char
                         }
                     )

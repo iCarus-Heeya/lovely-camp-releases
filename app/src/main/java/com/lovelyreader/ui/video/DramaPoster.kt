@@ -4,23 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.sp
-import com.lovelyreader.ui.theme.appColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -36,21 +26,24 @@ fun DramaPoster(
     url: String?,
     title: String,
     modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    hero: Boolean = false
 ) {
     val context = LocalContext.current
     val fixtureAsset = url?.takeIf { it.startsWith("fixture://") }?.removePrefix("fixture://")
     val safeUrl = url?.takeIf(::isSafeDramaPosterUrl)
-    val bitmap = produceState<Bitmap?>(initialValue = null, safeUrl, fixtureAsset) {
-        value = fixtureAsset?.let { asset ->
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    context.assets.open("fixture/$asset").use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let(::cropFixturePoster)
-                    }
-                }.getOrNull()
-            }
-        } ?: safeUrl?.let { imageUrl -> loadDramaPoster(imageUrl) }
+    val bitmap = key(safeUrl, fixtureAsset) {
+        produceState<Bitmap?>(initialValue = safeUrl?.let(posterCache::get)) {
+            if (value == null) value = fixtureAsset?.let { asset ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.assets.open("fixture/$asset").use { stream ->
+                            BitmapFactory.decodeStream(stream)?.let(::cropFixturePoster)
+                        }
+                    }.getOrNull()
+                }
+            } ?: safeUrl?.let { imageUrl -> loadDramaPoster(imageUrl) }
+        }
     }.value
 
     if (bitmap != null) {
@@ -61,7 +54,7 @@ fun DramaPoster(
             modifier = modifier
         )
     } else {
-        com.lovelyreader.ui.Foil(title, poster = true, modifier = modifier)
+        com.lovelyreader.ui.CinemaArtwork(title, modifier, hero)
     }
 }
 
@@ -99,24 +92,6 @@ internal fun dramaPosterSampleSize(width: Int, height: Int, maxWidth: Int, maxHe
         if (sample == 128) break
     }
     return sample
-}
-
-@Composable
-private fun DramaPosterFallback(title: String, modifier: Modifier) {
-    val colors = appColors()
-    Box(
-        modifier = modifier.background(Brush.linearGradient(listOf(colors.mistPink, colors.almond))),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = title.take(8),
-            color = colors.cocoa,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
-            textAlign = TextAlign.Center,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
 }
 
 private suspend fun loadDramaPoster(url: String): Bitmap? = withContext(Dispatchers.IO) {

@@ -28,20 +28,21 @@ import com.lovelyreader.source.QisuwangSource
 import com.lovelyreader.source.SearchResultMerger
 import com.lovelyreader.source.HttpTextClient
 import com.lovelyreader.source.collectNovelSearch
-import com.lovelyreader.source.SourceContentGuard
+import com.lovelyreader.data.CheckedLibrary
 import com.lovelyreader.source.SourceHealthLedger
 import com.lovelyreader.source.ZxcsSource
 import com.lovelyreader.source.normalizedBookIdentity
 import com.lovelyreader.source.compatibleWithAny
-import com.lovelyreader.source.safeCategoryBrowse
+import com.lovelyreader.source.receiveCategory
+import com.lovelyreader.source.searchInteractive
+import com.lovelyreader.source.inspectInteractivePage
+import com.lovelyreader.source.browseIssue
 import com.lovelyreader.source.stableBookId
 import com.lovelyreader.sync.ReadingEvent
 import com.lovelyreader.sync.ReadingEventType
 import com.lovelyreader.sync.ReadingLogSync
 import com.lovelyreader.ui.downloadBookWithFallback
 import com.lovelyreader.ui.navigation.nextReaderRoute
-import com.lovelyreader.network.NetworkRetryPolicy
-import com.lovelyreader.network.retryNetwork
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
@@ -80,9 +81,7 @@ internal class LibraryViewModel(
     private fun interactiveClient(interval: Long = 1200) = HttpTextClient(
         minimumIntervalMillis = interval, connectTimeoutMillis = 6000,
         readTimeoutMillis = 8000, closeConnectionOnCancellation = true,
-        responseInspector = { code, _ ->
-            if (code >= 400) throw java.io.IOException("HTTP $code")
-        }
+        responseInspector = ::inspectInteractivePage
     )
     // Downloads retain their longer, independent budgets in BookDownloadWorker.
     private val sources = listOf(
@@ -92,6 +91,25 @@ internal class LibraryViewModel(
         ZxcsSource(interactiveClient(), interactiveClient())
     )
     private val sourceHealth = SourceHealthLedger()
+    private val _sourceStatus = MutableStateFlow<Map<String,String>>(emptyMap())
+    val sourceStatus = _sourceStatus.asStateFlow()
+    private var lastTerm = ""
+    private var lastCategory: String? = null
+    private val found = linkedMapOf<String,List<SearchResult>>()
+    private val picks = linkedMapOf<String,List<SearchResult>>()
+    private val _catalog = MutableStateFlow<List<SearchResult>>(emptyList())
+    val catalog = _catalog.asStateFlow()
+    private fun rememberRows(items: List<SearchResult>) {
+        if (items.isNotEmpty()) _catalog.value = indexCatalog(_catalog.value,items)
+    }
+    private fun status(id:String, text:String) {
+        _sourceStatus.value = _sourceStatus.value + (id to text)
+    }
+
+    fun retrySource(id:String) {
+        if (id !in bookSourceNames || _isSearching.value || lastTerm.isBlank()) return
+        performSearch(lastTerm,id)
+    }
     private val discoveryRotation = DiscoveryRotation()
     private val discoveryCoordinator = DiscoveryCoordinator(discoveryRotation)
 
@@ -186,7 +204,9 @@ internal class LibraryViewModel(
         libraryError = false
         viewModelScope.launch {
             try {
-                persistence.load()?.let(repository::restore)
+                persistence.load()?.let { snapshot ->
+                    repository.restoreChecked(withContext(Dispatchers.Default) { CheckedLibrary(snapshot) })
+                }
             } catch (failure: Exception) {
                 if (failure is kotlinx.coroutines.CancellationException) throw failure
                 libraryError = true
@@ -195,9 +215,8 @@ internal class LibraryViewModel(
             _appTheme.value = repository.appTheme
             _shelfBooks.value = repository.bookshelf()
             _downloadStatuses.value = repository.bookshelf().associate { book ->
-                val offline = repository.offlineChapterFor(book.id)
                 book.id to when {
-                    offline != null && (LOCAL_TXT in book.sourceIds || SourceContentGuard.isReadableNovelText(offline.content)) -> {
+                    isBookReady(book.id) -> {
                         BookDownloadStatus(DownloadState.Ready, 100)
                     }
                     repository.partialChaptersFor(book.id).isNotEmpty() -> {
@@ -239,9 +258,10 @@ internal class LibraryViewModel(
     fun isBookReady(bookId: String): Boolean {
         if (bookId in _downloadingBookIds.value) return false
         val content = repository.offlineChapterFor(bookId)?.content ?: return false
-        if (repository.bookById(bookId)?.sourceIds?.contains(LOCAL_TXT) == true) return content.isNotBlank()
-        if (!SourceContentGuard.isReadableNovelText(content)) return false
-        return content.length >= 500
+        // Restore and worker ingestion validate the exact string before publishing.
+        // Opening a multi-megabyte book must not reparse all its HTML on Main.
+        return if (repository.bookById(bookId)?.sourceIds?.contains(LOCAL_TXT) == true)
+            content.isNotEmpty() else content.length >= 500
     }
 
     fun openShelf() {
@@ -250,7 +270,10 @@ internal class LibraryViewModel(
         _screen.value = Screen.Shelf
     }
 
-    fun clearBookSearchHistory() { _searchHistory.value = emptyList() }
+    fun clearBookSearchHistory() {
+        _searchHistory.value = emptyList()
+        _catalog.value = emptyList()
+    }
 
     fun openSearch() {
         recordReaderExitProgress()
@@ -317,7 +340,19 @@ internal class LibraryViewModel(
         _screen.value = Screen.Detail(result)
     }
 
+    private var readingOrigin: Screen = Screen.Shelf
+
+    fun closeReader() {
+        recordReaderExitProgress()
+        _screen.value = readingOrigin
+        readingOrigin = Screen.Shelf
+    }
+
     fun navigateToReader(bookId: String) {
+        readingOrigin = when (val from = _screen.value) {
+            Screen.Search, is Screen.Detail -> from
+            else -> Screen.Shelf
+        }
         _lastReaderBookId.value = bookId
         _readerChapter.value = null
         _chapterLoadAttempted.value = false
@@ -339,11 +374,18 @@ internal class LibraryViewModel(
     }
 
     @Suppress("UNUSED_PARAMETER")
-    fun refreshRanking(period: RankingPeriod, category: String = "全部") {
+    fun retryPicks(id: String) {
+        val category = lastCategory ?: return
+        if (!_isLoadingRanking.value) refreshRanking(RankingPeriod.MONTH,category,id)
+    }
+
+    fun refreshRanking(period: RankingPeriod, category: String = "全部", only: String? = null) {
         cancelDiscoveryJobs()
         val requestId = rankingGate.begin()
         _isLoadingRanking.value = true
-        _rankingResults.value = emptyList()
+        if (only == null) _sourceStatus.value = emptyMap()
+        if (category != lastCategory) { picks.clear(); _rankingResults.value = emptyList() }
+        lastCategory = category
         _rankingMessage.value = if (category == "全部") {
             "正在从各来源首页刷新精选。"
         } else {
@@ -352,18 +394,37 @@ internal class LibraryViewModel(
         rankingJob = viewModelScope.launch {
             try {
                 val sourceResults = sources.mapNotNull { source ->
-                    if (!sourceHealth.canRequest(source.sourceId)) return@mapNotNull null
-                    (source as? BrowsableNovelSource)?.let { source to it }
-                }.map { (source, browse) ->
+                    if (source !is BrowsableNovelSource || (only != null && source.sourceId != only)) return@mapNotNull null
+                    if (only == null && !sourceHealth.canRequest(source.sourceId)) {
+                        status(source.sourceId,"稍后重试")
+                        return@mapNotNull null
+                    }
+                    status(source.sourceId,"查询中")
+                    source to (source as BrowsableNovelSource)
+                }.map { (source,browse) ->
                     async {
-                        val result = withContext(Dispatchers.Default) { safeCategoryBrowse(10_000) {
-                            if (category == "全部") browse.homepageFeatured()
-                            else browse.categoryBrowse(category, 1)
-                        } }
+                        val result = receiveCategory(viewModelScope, if (only == null) 10_000 else 32_000) {
+                            withContext(Dispatchers.Default) {
+                                if (category == "全部") browse.homepageFeatured()
+                                else browse.categoryBrowse(category, 1)
+                            }
+                        }
+                        if (!rankingGate.isCurrent(requestId)) return@async source.sourceId to result
                         when (result) {
-                            is CategoryBrowseResult.Success -> sourceHealth.recordSuccess(source.sourceId)
-                            is CategoryBrowseResult.Failure -> sourceHealth.recordFailure(source.sourceId, result.reason)
-                            CategoryBrowseResult.Unsupported -> Unit
+                            is CategoryBrowseResult.Success -> {
+                                sourceHealth.recordSuccess(source.sourceId)
+                                status(source.sourceId,"精选 · ${result.items.size} 本")
+                                rememberRows(result.items)
+                                picks[source.sourceId] = result.items
+                                val seen = repository.seenBookIdentities()
+                                _rankingResults.value = SearchResultMerger.merge(picks.values.flatten())
+                                    .filterNot { compatibleWithAny(normalizedBookIdentity(it), seen) }
+                            }
+                            is CategoryBrowseResult.Failure -> {
+                                sourceHealth.recordFailure(source.sourceId,result.reason)
+                                status(source.sourceId, browseIssue(result.reason))
+                            }
+                            CategoryBrowseResult.Unsupported -> status(source.sourceId,"无此分类")
                         }
                         source.sourceId to result
                     }
@@ -373,21 +434,15 @@ internal class LibraryViewModel(
                     val successes = sourceResults.mapNotNull { (_, result) -> result as? CategoryBrowseResult.Success }
                     val failures = sourceResults.count { it.second is CategoryBrowseResult.Failure }
                     val seenBooks = repository.seenBookIdentities()
-                    _rankingResults.value = SearchResultMerger.merge(successes.flatMap { it.items })
+                    _rankingResults.value = SearchResultMerger.merge(picks.values.flatten())
                         .filterNot { compatibleWithAny(normalizedBookIdentity(it), seenBooks) }
                     _rankingMessage.value = when {
+                        _rankingResults.value.isNotEmpty() && successes.isEmpty() -> "部分来源未连接，保留上次的精选"
                         sourceResults.isEmpty() && sources.any { !sourceHealth.canRequest(it.sourceId) } ->
                             "来源暂时不可用，请稍后重试；这不是“没有找到”。"
                         successes.isEmpty() && failures > 0 -> sourceResults.mapNotNull { (id, result) ->
                             val failure = result as? CategoryBrowseResult.Failure ?: return@mapNotNull null
-                            val reason = when (failure.reason) {
-                                "SocketTimeoutException", "请求超时" -> "连接超时"
-                                "UnknownHostException" -> "域名暂不可用"
-                                "SSLHandshakeException", "SSLException" -> "安全连接失败"
-                                "IOException", "ConnectException", "SocketException" -> "暂时无法连接"
-                                "IllegalArgumentException", "IllegalStateException" -> "站点响应异常"
-                                else -> failure.reason.takeIf { it.any { c -> c in '一'..'龥' } } ?: "请求失败"
-                            }
+                            val reason = browseIssue(failure.reason)
                             "${sources.first { it.sourceId == id }.displayName}  ·  $reason"
                         }.joinToString("\n")
                         successes.isEmpty() -> "没有来源能精确提供「$category」分类，不会回退到近似栏目。"
@@ -420,7 +475,9 @@ internal class LibraryViewModel(
             val endpoints = sources.mapNotNull { source ->
                 val browse = source as? BrowsableNovelSource ?: return@mapNotNull null
                 DiscoveryEndpoint(source.sourceId) { requestedCategory, page ->
-                    safeCategoryBrowse(8_000) { browse.categoryBrowse(requestedCategory, page) }
+                    receiveCategory(viewModelScope, 8_000) {
+                        withContext(Dispatchers.Default) { browse.categoryBrowse(requestedCategory, page) }
+                    }
                 }
             }
             try {
@@ -433,6 +490,7 @@ internal class LibraryViewModel(
                     isCurrent = { randomGate.isCurrent(requestId) }
                 )
                 if (randomGate.isCurrent(requestId)) {
+                    rememberRows(outcome.items)
                     _randomResults.value = outcome.items
                     _isRandomExhausted.value = outcome.status == DiscoveryLoadStatus.EXHAUSTED
                     _randomMessage.value = when (outcome.status) {
@@ -466,85 +524,116 @@ internal class LibraryViewModel(
     }
 
     private fun cancelDiscoveryJobs() {
-        searchJob?.cancel()
-        rankingJob?.cancel()
-        randomJob?.cancel()
+        _sourceStatus.value = _sourceStatus.value.mapValues { (_, text) -> stoppedStatus(text) }
+        if (_isSearching.value) _searchMessage.value = stoppedMessage(_searchResults.value.size)
+        if (_isLoadingRanking.value) _rankingMessage.value = stoppedMessage(_rankingResults.value.size)
+        if (_isLoadingRandom.value) _randomMessage.value = stoppedMessage(_randomResults.value.size)
+        // Invalidate delivery before cancellation can synchronously run a job's finally block.
         searchRunId += 1
         rankingGate.begin()
         randomGate.begin()
+        searchJob?.cancel()
+        rankingJob?.cancel()
+        randomJob?.cancel()
         _isSearching.value = false
         _isLoadingRanking.value = false
         _isLoadingRandom.value = false
     }
 
-    fun performSearch(query: String) {
+    fun performSearch(query: String, only: String? = null) {
         cancelDiscoveryJobs()
-        val runId = searchRunId + 1
-        searchRunId = runId
-        if (query.isBlank()) {
-            _isSearching.value = false
+        val runId = ++searchRunId
+        if (lastTerm != query) {
+            found.clear()
             _searchResults.value = emptyList()
+            lastTerm = query
+        }
+        if (query.isBlank()) {
             _searchMessage.value = WarmPhrases.searchIdle.random()
             return
         }
-        _searchHistory.value = (listOf(query) + _searchHistory.value.filter { it != query }).take(8)
-        recordEvent(ReadingEventType.SEARCH, keyword = query)
+        if (only == null) {
+            _sourceStatus.value = emptyMap()
+            _searchHistory.value = (listOf(query) + _searchHistory.value.filter { it != query }).take(8)
+            recordEvent(ReadingEventType.SEARCH, keyword = query)
+        }
         _isSearching.value = true
-        _searchMessage.value = WarmPhrases.searchLoading.random()
-        _searchResults.value = emptyList()
+        _searchMessage.value = "正在查询书源"
+        val byId = sources.filter { if (only != null) it.sourceId == only else sourceHealth.canRequest(it.sourceId) }
+            .associateBy { it.sourceId }
+        if (only == null) sources.filterNot { it.sourceId in byId }.forEach { status(it.sourceId,"稍后重试") }
+        byId.keys.forEach { status(it,"查询中") }
         searchJob = viewModelScope.launch {
             try {
-                val eligibleSources = sources.filter { sourceHealth.canRequest(it.sourceId) }
-                val byId = eligibleSources.associateBy { it.sourceId }
-                val batch = collectNovelSearch(viewModelScope, byId.keys.toList(), 12_000L) { id, publish ->
+                val batch = collectNovelSearch(viewModelScope, byId.keys.toList(),
+                    if (only == null) 12_000L else 32_000L,
+                    report = { id, rows, error, done ->
+                        if (searchRunId == runId) {
+                            rememberRows(rows)
+                            if (error == null || rows.isNotEmpty()) found[id] = rows
+                            _searchResults.value = SearchResultMerger.merge(found.values.flatten())
+                            status(id, when {
+                                error != null && !found[id].isNullOrEmpty() -> "保留 ${found[id]?.size} 本 · $error"
+                                error != null -> error
+                                !done -> "已找到 ${rows.size} 本"
+                                rows.isEmpty() -> "未匹配"
+                                else -> "找到 ${rows.size} 本"
+                            })
+                        }
+                    }) { id, publish ->
                     withContext(Dispatchers.Default) {
-                        retryNetwork(
-                            policy = NetworkRetryPolicy(maxAttempts = 2, initialDelayMillis = 400L, maxDelayMillis = 800L),
-                            request = { byId.getValue(id).searchWithProgress(query, publish) }
-                        )
+                        searchInteractive { byId.getValue(id).searchWithProgress(query, publish) }
                     }
                 }
                 if (searchRunId == runId) {
                     batch.completed.forEach(sourceHealth::recordSuccess)
-                    batch.failed.forEach { sourceHealth.recordFailure(it, "本次搜索超时或失败") }
-                    _searchResults.value = batch.matches
+                    batch.failed.forEach { sourceHealth.recordFailure(it, batch.reasons[it] ?: "查询失败") }
+                    val count = _searchResults.value.size
                     _searchMessage.value = when {
-                        eligibleSources.isEmpty() -> "书源暂时不可用，稍后可以重试。"
-                        batch.completed.isEmpty() -> "书源网络暂时不可用，请稍后重试。"
-                        batch.matches.isEmpty() && batch.failed.isNotEmpty() -> "暂未找到，部分书源连接失败。"
-                        batch.matches.isEmpty() -> "没有找到匹配的作品，试试书名或作者。"
-                        else -> "找到 ${batch.matches.size} 条结果" + if (batch.failed.isEmpty()) "" else "，部分书源未响应"
+                        count > 0 && (batch.failed.isNotEmpty() || (only==null && byId.size<sources.size)) ->
+                            "部分站点未响应，保留 $count 本可用结果"
+                        count > 0 -> "找到 $count 本"
+                        byId.isEmpty() -> "书源暂时不可用，可单独重试。"
+                        batch.completed.isEmpty() -> "书源网络暂时不可用，请单独重试。"
+                        batch.failed.isNotEmpty() -> "暂未找到，部分书源连接失败。"
+                        else -> "没有找到匹配的作品，试试书名或作者。"
                     }
                 }
-            } finally {
-                if (searchRunId == runId) {
-                    _isSearching.value = false
-                }
-            }
+            } finally { if (searchRunId == runId) _isSearching.value = false }
         }
     }
 
-    fun startDownloadToShelf(result: SearchResult, preferredBook: Book? = null) {
-        val book = preferredBook ?: result.toBook()
+    fun startDownloadToShelf(
+        result: SearchResult, preferredBook: Book? = null, keepBrowsing: Boolean = false
+    ) {
+        val existing = repository.bookById(result.shelfKey)
+            ?: preferredBook?.let { repository.bookById(it.id) }
+        // A detail response can correct title or author. Keep the search row's identity
+        // for a new addition, and always retain the ID (and progress) of an existing book.
+        val book = existing ?: preferredBook?.let { if (keepBrowsing) it.copy(id=result.shelfKey) else it }
+            ?: result.toBook()
+        if (book.id in _downloadingBookIds.value || (existing != null && isBookReady(book.id))) return
         repository.addToShelf(book)
         _shelfBooks.value = repository.bookshelf()
         repository.markSeenBook(book.title, book.author)
         repository.rebindChapter(book.id,result.bookUrl)
-        recordEvent(ReadingEventType.ADD_SHELF, book = book, sourceId = result.sourceId)
-        _selectedDetail.value = null
-        _readerChapter.value = null
-        _chapterLoadAttempted.value = false
-        _lastReaderBookId.value = book.id
+        if (existing == null) recordEvent(ReadingEventType.ADD_SHELF, book = book, sourceId = result.sourceId)
+        if (!keepBrowsing) {
+            _selectedDetail.value = null
+            _readerChapter.value = null
+            _chapterLoadAttempted.value = false
+            _lastReaderBookId.value = book.id
+        }
         updateDownloadStatus(book.id, BookDownloadStatus(DownloadState.Downloading, 1, "准备下载"))
         _downloadingBookIds.value = _downloadingBookIds.value + book.id
-        _screen.value = Screen.Shelf
+        if (!keepBrowsing) _screen.value = Screen.Shelf
 
         // Save the shelf snapshot before WorkManager starts. A worker may be
         // launched immediately, so an asynchronous persist after enqueue can
         // otherwise race with the worker's initial restore.
         viewModelScope.launch {
             runCatching {
-                persistence.save(repository.snapshot())
+                persistence.saveShelfEntry(repository.snapshot(), book.id)
                 downloadScheduler.enqueue(
                     BookDownloadWorkInput(
                         bookId = book.id,
@@ -587,7 +676,8 @@ internal class LibraryViewModel(
             _readerChapter.value = null
             _chapterLoadAttempted.value = false
         }
-        persist()
+        _downloadingBookIds.value = _downloadingBookIds.value - bookId
+        viewModelScope.launch { persistence.saveShelfEntry(repository.snapshot(), bookId) }
         book?.let { recordEvent(ReadingEventType.DELETE_BOOK, book = it) }
     }
 
@@ -603,21 +693,23 @@ internal class LibraryViewModel(
         viewModelScope.launch {
             _isLoadingChapter.value = true
             _chapterLoadAttempted.value = false
-            _readerChapter.value = repository.offlineChapterFor(bookId)
-                ?.takeIf { repository.bookById(bookId)?.sourceIds?.contains(LOCAL_TXT) == true || SourceContentGuard.isReadableNovelText(it.content) }
+            _readerChapter.value = if (isBookReady(bookId)) repository.offlineChapterFor(bookId) else null
             _chapterLoadAttempted.value = true
             _isLoadingChapter.value = false
         }
     }
 
-    fun updateProgress(bookId: String, percent: Int, lastReadIndex: Int = 0, lastReadOffset: Int = 0) {
+    fun updateProgress(bookId: String, percent: Int, lastReadIndex: Int, textOffset: Int) {
         val existing = repository.progressFor(bookId)
+        if (existing != null && existing.percent == percent && existing.lastReadIndex == lastReadIndex &&
+            existing.textOffset == textOffset) return
         repository.updateProgress(
             bookId = bookId,
             chapterUrl = existing?.chapterUrl ?: _readerChapter.value?.url.orEmpty(),
             percent = percent,
             lastReadIndex = lastReadIndex,
-            lastReadOffset = lastReadOffset
+            lastReadOffset = existing?.takeIf { it.lastReadIndex == lastReadIndex }?.lastReadOffset ?: 0,
+            textOffset = textOffset
         )
         persist()
         // 阅读进度不再每次滚动都上报，只在打开书和退出阅读器时各记录一次。
@@ -634,7 +726,7 @@ internal class LibraryViewModel(
         _shelfBooks.value = repository.bookshelf()
         _lastReaderBookId.value = book.id
         updateDownloadStatus(book.id, BookDownloadStatus(DownloadState.Ready, 100))
-        persistence.save(repository.snapshot())
+        persistence.saveShelfEntry(repository.snapshot(), book.id)
         return book
     }
 
@@ -684,9 +776,10 @@ internal class LibraryViewModel(
 
     fun sortedBookshelf(): List<Book> = sortBooks(_shelfBooks.value, _shelfSortMode.value)
     fun progressFor(bookId: String): Int = repository.progressFor(bookId)?.percent ?: 0
-    fun lastReadPositionFor(bookId: String): Pair<Int, Int> = repository.lastReadPositionFor(bookId)
+    fun lastReadPositionFor(bookId: String) = repository.progressFor(bookId)
     fun readerPreferences(): Pair<Int, Boolean> = repository.readerPreferences()
     fun updateReaderFontSize(fontSize: Int) {
+        if (fontSize == repository.readerPreferences().first) return
         repository.updateReaderPreferences(fontSize = fontSize)
         persist()
     }
@@ -694,10 +787,12 @@ internal class LibraryViewModel(
     fun readerLineSpacing(): Int = repository.readerLineSpacing()
 
     fun updateReaderLineSpacing(lineSpacing: Int) {
+        if (lineSpacing == repository.readerLineSpacing()) return
         repository.updateReaderPreferences(lineSpacing = lineSpacing)
         persist()
     }
     fun updateReaderNightMode(nightMode: Boolean) {
+        if (nightMode == repository.readerPreferences().second) return
         repository.updateReaderPreferences(nightMode = nightMode)
         persist()
     }
@@ -713,18 +808,19 @@ internal class LibraryViewModel(
 
     fun snapshotForBackup(): LibrarySnapshot = repository.snapshot()
 
-    fun restoreBackup(snapshot: LibrarySnapshot) {
-        repository.restore(snapshot)
+    suspend fun restoreBackup(snapshot: LibrarySnapshot) {
+        check(libraryReady && downloadingBookIds.value.isEmpty()) { "请等书籍下载完成后再合并" }
+        val merged = persistence.importBooks(repository.snapshot(), snapshot)
+        repository.restoreChecked(withContext(Dispatchers.Default) { CheckedLibrary(merged) })
         _appTheme.value = repository.appTheme
         _shelfBooks.value = repository.bookshelf()
         _downloadStatuses.value = repository.bookshelf().associate { book ->
-            book.id to if (repository.offlineChapterFor(book.id) != null) {
+            book.id to if (isBookReady(book.id)) {
                 BookDownloadStatus(DownloadState.Ready, 100)
             } else {
                 BookDownloadStatus()
             }
         }
-        persist()
     }
 
     fun downloadStatusFor(bookId: String): BookDownloadStatus {
@@ -744,22 +840,36 @@ internal class LibraryViewModel(
         downloadWatchJobs[bookId] = viewModelScope.launch {
             var handledFinal = false
             downloadScheduler.observe(bookId).collect { task ->
-                updateDownloadStatus(bookId, task.progress)
+                val finished = task.state == BookDownloadTaskState.SUCCEEDED ||
+                    task.state == BookDownloadTaskState.FAILED || task.state == BookDownloadTaskState.CANCELLED
+                if (!finished) updateDownloadStatus(bookId, task.progress)
                 if (task.state == BookDownloadTaskState.ENQUEUED ||
                     task.state == BookDownloadTaskState.RUNNING
                 ) {
                     _downloadingBookIds.value = _downloadingBookIds.value + bookId
                 }
-                if (task.state == BookDownloadTaskState.SUCCEEDED ||
-                    task.state == BookDownloadTaskState.FAILED ||
-                    task.state == BookDownloadTaskState.CANCELLED
-                ) {
-                    _downloadingBookIds.value = _downloadingBookIds.value - bookId
+                if (finished) {
                     if (!handledFinal) {
                         handledFinal = true
-                        persistence.load()?.let(repository::restore)
+                        // Only absorb this worker's changes. Never reset other books or marks.
+                        // WorkManager also replays completed jobs on cold start.
+                        // Skip a second disk load and parse if restore already supplied the text.
+                        if (!isBookReady(bookId)) {
+                            val fresh = persistence.loadBook(bookId)?.let { snapshot ->
+                                withContext(Dispatchers.Default) { CheckedLibrary(snapshot).snapshot }
+                            }
+                            if (fresh != null && repository.bookById(bookId) != null) {
+                                repository.acceptDownload(bookId, fresh)
+                            }
+                        }
                         _shelfBooks.value = repository.bookshelf()
                     }
+                    _downloadingBookIds.value = _downloadingBookIds.value - bookId
+                    updateDownloadStatus(bookId, when {
+                        isBookReady(bookId) -> BookDownloadStatus(DownloadState.Ready, 100, "可以阅读")
+                        task.state == BookDownloadTaskState.SUCCEEDED -> BookDownloadStatus(DownloadState.Failed, message = "正文不完整，请重试")
+                        else -> task.progress
+                    })
                 }
             }
         }
@@ -790,12 +900,12 @@ internal class LibraryViewModel(
     }
 
     private fun persist() {
-        persistLibrarySnapshot(viewModelScope, persistence, repository::snapshot)
+        viewModelScope.launch { persistence.saveReadingState(repository.snapshot()) }
     }
 
     private fun SearchResult.toBook(): Book {
         return Book(
-            id = stableBookId(sourceId, title, author),
+            id = shelfKey,
             title = title,
             author = author,
             status = BookStatus.UNKNOWN,
@@ -828,3 +938,6 @@ internal class LibraryViewModel(
         )
     }
 }
+
+internal val SearchResult.shelfKey: String
+    get() = stableBookId(sourceId, title, author)

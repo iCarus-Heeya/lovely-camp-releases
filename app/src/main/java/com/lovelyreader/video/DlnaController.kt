@@ -46,14 +46,17 @@ class DlnaController(
     }
 
     fun discover(onResult: (List<DlnaRenderer>, String) -> Unit): Job = scope.launch {
-        val lock = (appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-            ?.createMulticastLock("lovely-reader-dlna")
-            ?.apply { setReferenceCounted(false); acquire() }
+        var lock: WifiManager.MulticastLock? = null
         try {
+            lock = (appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.createMulticastLock("lovely-reader-dlna")
+                ?.apply { setReferenceCounted(false); acquire() }
             val locations = findRendererDescriptionUrls()
             val renderers = locations.mapNotNull(::fetchRenderer).distinctBy(DlnaRenderer::id)
             val message = dlnaDiscoveryMessage(locations.size, renderers.size)
             withContext(Dispatchers.Main) { onResult(renderers, message) }
+        } catch (e:kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             withContext(Dispatchers.Main) {
                 onResult(emptyList(), "搜索电视失败，请检查同一 Wi-Fi 后重试。")
@@ -138,9 +141,7 @@ class DlnaController(
         target: CastMediaTarget,
         onPlaying: () -> Unit = {}
     ): Boolean = withContext(Dispatchers.IO) {
-        var hadPlayingState = false
-        var playingCallbackSent = false
-        var lastPlayingStatus: DlnaPlaybackStatus? = null
+        val progress = ReceiverProgress(target.url)
         val startDeadlineNanos = System.nanoTime() + START_CONFIRM_TIMEOUT_MILLIS * 1_000_000L
         try {
             while (currentCoroutineContext().isActive) {
@@ -149,30 +150,13 @@ class DlnaController(
                     queryPlaybackStatus(renderer)
                 }
                 currentCoroutineContext().ensureActive()
-                val uriMatches = dlnaMediaUrisMatch(status.trackUri, target.url)
-                if (status.transportStatus == "ERROR_OCCURRED" ||
-                    (hadPlayingState && status.trackUri != null && !uriMatches)) return@withContext false
-                when (status.transportState) {
-                    "PLAYING" -> if (uriMatches) {
-                        hadPlayingState = true
-                        lastPlayingStatus = status
-                        if (!playingCallbackSent) {
-                            playingCallbackSent = true
-                            withContext(Dispatchers.Main.immediate) { onPlaying() }
-                        }
-                    }
-                    "STOPPED" -> if (hadPlayingState) {
-                        return@withContext isVerifiedDlnaNaturalEnd(
-                            status,
-                            target.url,
-                            hadPlayingState,
-                            lastPlayingStatus
-                        )
-                    }
-                    "NO_MEDIA_PRESENT" -> return@withContext false
-                    "ERROR_OCCURRED" -> return@withContext false
+                when (progress.observe(status)) {
+                    ReceiverStep.Started -> withContext(Dispatchers.Main.immediate) { onPlaying() }
+                    ReceiverStep.Finished -> return@withContext true
+                    ReceiverStep.Interrupted -> return@withContext false
+                    ReceiverStep.Waiting -> Unit
                 }
-                if (!hadPlayingState && System.nanoTime() >= startDeadlineNanos) {
+                if (!progress.started && System.nanoTime() >= startDeadlineNanos) {
                     return@withContext false
                 }
                 delay(PLAYBACK_POLL_MILLIS)

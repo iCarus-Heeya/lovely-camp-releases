@@ -42,7 +42,7 @@ class VideoDownloadCoordinatorTest {
 
         override fun download(url: String): DownloadResult {
             urls += url
-            return DownloadResult.Accepted
+            return DownloadResult.Accepted(42L)
         }
     }
 }

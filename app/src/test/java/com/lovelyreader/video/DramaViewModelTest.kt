@@ -8,6 +8,7 @@ import com.lovelyreader.ui.video.DramaViewModel
 import com.lovelyreader.ui.video.VideoLibraryDramaStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -19,6 +20,53 @@ import org.junit.Test
 import java.io.IOException
 
 class DramaViewModelTest {
+    @Test fun batchSkipsEncryptedAndEmbeddedEpisodesAndRetriesOnlyTheFailedEpisode() = runTest {
+        val root = VideoSiteRoot("https://video.example",1L)
+        val page = "https://video.example/title/1"
+        val title = VideoTitle(page,"A",page)
+        val source = VideoSource("one",page,"A")
+        val episodes=(1..4).map { VideoEpisode("ep$it",source.id,"第${it}集","https://video.example/$it",it,page) }
+        val media=episodes.associate { ep ->
+            val file="https://media.example/${ep.id}.mp4"
+            ep.id to VideoMediaLink(file,file,isEncrypted=ep.id=="ep3",
+                playbackMode=if (ep.id=="ep4") VideoPlaybackMode.SITE_PLAYER else VideoPlaybackMode.DIRECT_MEDIA)
+        }.toMutableMap()
+        val repo=VideoLibraryRepository(object : VideoLibraryPersistence {
+            override fun load():VideoLibrarySnapshot?=null
+            override suspend fun save(snapshot:VideoLibrarySnapshot)=Unit
+        },this)
+        val accepted=mutableListOf<String>()
+        val vm=DramaViewModel(
+            FakeResolver(VideoRootResolution(root, VideoRootResolutionStatus.RESOLVED, "ok")),
+            FakeAdapter(VideoTitleDetail(title, listOf(source)),mapOf(source.id to episodes),media),
+            VideoLibraryDramaStore(repo),DramaDownloadEnqueuer { url ->
+                accepted.add(url)
+                DownloadResult.Accepted(accepted.size.toLong())
+            },this)
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        episodes.forEach { vm.toggleEpisode(it.id) }
+        vm.enqueueSelectedEpisodes()
+        vm.enqueueSelectedEpisodes()
+        vm.submitting.first { !it }
+        assertEquals(listOf("ep1","ep2"),repo.downloadQueue().map { it.episodeId })
+        assertEquals(listOf(1L,2L),repo.downloadQueue().map { it.systemDownloadId })
+        vm.enqueueSelectedEpisodes()
+        vm.submitting.first { !it }
+        assertEquals(2,accepted.size)
+        val old = repo.downloadQueue().first().copy(status=VideoDownloadStatus.FAILED)
+        repo.applyDownloadStates(listOf(old))
+        val fresh="https://media.example/retry.mp4"
+        media[old.episodeId]=VideoMediaLink(fresh,fresh)
+        vm.retryDownload(old)
+        vm.submitting.first { !it }
+        assertEquals(3,accepted.size)
+        assertEquals(fresh,accepted.last())
+        assertEquals(2,repo.downloadQueue().size)
+        assertTrue(repo.downloadQueue().none { it.directUrlHash==old.directUrlHash })
+    }
+
     @Test
     fun `opening a saved episode restores its checkpoint and ignores a superseded playback token`() = runTest {
         val title = VideoTitle("drama", "Drama", "https://video.example/title/drama")
@@ -910,9 +958,17 @@ class DramaViewModelTest {
                 .also(downloads::add)
         }
         override fun downloadQueue(): List<VideoDownloadTask> = downloads.toList()
+        override fun registerDownload(task:VideoDownloadTask,replaceHash:String?) {
+            downloads.removeAll { it.directUrlHash == replaceHash }
+            downloads.add(task)
+        }
+        override fun applyDownloadStates(updated:List<VideoDownloadTask>) {
+            downloads.clear()
+            downloads.addAll(updated)
+        }
     }
 
     private class FakeDownloadEnqueuer : DramaDownloadEnqueuer {
-        override fun enqueue(url: String): DownloadResult = DownloadResult.Accepted
+        override fun enqueue(url: String): DownloadResult = DownloadResult.Accepted(42L)
     }
 }

@@ -23,8 +23,8 @@ internal fun dlnaDiscoverySearchTargets(): List<String> = listOf(
 
 internal fun dlnaDiscoveryMessage(locationCount: Int, rendererCount: Int): String = when {
     rendererCount > 0 -> "已找到 $rendererCount 台可投屏设备"
-    locationCount == 0 -> "未收到电视的 SSDP 响应；请检查电视投屏开关、访客网络或路由器 AP 隔离。"
-    else -> "收到 $locationCount 个设备响应，但没有发现可用的 DLNA 播放服务。"
+    locationCount == 0 -> "没找到电视。请打开电视的投屏功能，确认手机和电视连着同一个 Wi-Fi，并避开访客网络。"
+    else -> "发现 $locationCount 台设备，暂时没有可用的 DLNA 播放服务。"
 }
 
 internal fun dlnaDescriptionUrlFromSsdp(response: String): String? =
@@ -144,6 +144,35 @@ internal fun parseDlnaPlaybackStatus(
         trackDurationMs = dlnaClockToMillis(position?.dlnaXmlValue("TrackDuration")),
         transportStatus = transport?.dlnaXmlValue("CurrentTransportStatus")?.uppercase()
     )
+}
+
+internal enum class ReceiverStep { Waiting, Started, Finished, Interrupted }
+
+/** The initial timeout no longer applies after confirmed playback. Stop watching
+ * if the device loses its state or switches to someone else's media. */
+internal class ReceiverProgress(private val target: String) {
+    private var lastPlaying: DlnaPlaybackStatus? = null
+    val started get() = lastPlaying != null
+
+    fun observe(status: DlnaPlaybackStatus): ReceiverStep {
+        val matches = dlnaMediaUrisMatch(status.trackUri, target)
+        return when {
+            status.transportStatus == "ERROR_OCCURRED" || status.transportState == null ->
+                ReceiverStep.Interrupted
+            started && !matches -> ReceiverStep.Interrupted
+            status.transportState == "PLAYING" && matches -> {
+                val first = !started
+                lastPlaying = status
+                if (first) ReceiverStep.Started else ReceiverStep.Waiting
+            }
+            status.transportState == "STOPPED" && started ->
+                if (isVerifiedDlnaNaturalEnd(status, target, true, lastPlaying)) ReceiverStep.Finished
+                else ReceiverStep.Interrupted
+            status.transportState == "NO_MEDIA_PRESENT" || status.transportState == "ERROR_OCCURRED" ->
+                ReceiverStep.Interrupted
+            else -> ReceiverStep.Waiting
+        }
+    }
 }
 
 /** A receiver has to report the same URI and a near-end position before auto-advance is allowed. */

@@ -28,7 +28,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.*
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -60,6 +60,17 @@ internal fun matchesBook(title:String, author:String, input:String, field:FieldK
 internal val bookSourceNames=mapOf("ixdzs" to "爱下电子书", "ijjxs" to "久久小说下载网",
     "qisuwang" to "奇书网","qinkan" to "勤看小说","zxcs" to "知轩藏书")
 
+// Session only. Never add test content, book bodies or direct download links.
+internal fun indexCatalog(previous: List<SearchResult>, fresh: List<SearchResult>): List<SearchResult> =
+    (fresh + previous).distinctBy { it.sourceId to it.bookUrl }.take(480)
+
+internal fun cachedSuggestions(catalog: List<SearchResult>, current: List<SearchResult>, term: String, field: FieldKind): List<SearchResult> {
+    if (term.isBlank()) return emptyList()
+    val shown = current.mapTo(hashSetOf()) { it.title to it.author }
+    return catalog.asSequence().filter { matchesBook(it.title,it.author,term,field) && shown.add(it.title to it.author) }
+        .take(8).toList()
+}
+
 private fun topicIcon(topic:String):ImageVector = when(topic) {
     "言情" -> Icons.Outlined.FavoriteBorder
     "现代都市" -> Icons.Outlined.LocationCity
@@ -84,7 +95,10 @@ fun SearchScreen(
     onAddResultToShelf:(SearchResult)->Unit, onSearchModeChanged:(String)->Unit, onCancelDiscoveryLoads:()->Unit,
     experienceSwitch:(@Composable ()->Unit)?=null, bottomBar:@Composable ()->Unit={},
     shelf:List<Book> = emptyList(), onBook:(Book)->Unit = {}, onClearHistory:()->Unit={},
-    inFront:Boolean=true
+    sourceStatus:Map<String,String> = emptyMap(), retrySource:(String)->Unit = {},
+    catalog: List<SearchResult> = emptyList(), retryPicks:(String)->Unit = {},
+    transfers: Map<String, BookDownloadStatus> = emptyMap(), activeTransfers: Set<String> = emptySet(),
+    goToShelf: (() -> Unit)? = null, inFront:Boolean=true
 ) {
     var value by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
     var submitted by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
@@ -97,6 +111,8 @@ fun SearchScreen(
     val focus=LocalFocusManager.current
     val scroll=rememberLazyListState()
     val scope=rememberCoroutineScope()
+    val still = LocalStill.current
+    val byId = remember(shelf) { shelf.associateBy { it.id } }
     val home = lane==BookLane.Query && value.isBlank() && !typing
     val request = submitted.isNotBlank() && submitted==value.trim()
     val local=remember(value,shelf,field) { shelf.filter { matchesBook(it.title,it.author,value,field) } }
@@ -108,6 +124,9 @@ fun SearchScreen(
             field==FieldKind.Both -> results
             else -> results.filter { matchesBook(it.title,it.author,submitted,field) }
         }
+    }
+    val cached=remember(lane,catalog,rows,value,field) {
+        if (lane==BookLane.Query) cachedSuggestions(catalog,rows,value,field) else emptyList()
     }
     val busy=when(lane){ BookLane.Picks->isLoadingRanking; BookLane.Roam->isLoadingRandom; BookLane.Query->isSearching && request }
     val report=when(lane){BookLane.Picks->rankingMessage;BookLane.Roam->randomMessage;BookLane.Query->message}
@@ -156,14 +175,23 @@ fun SearchScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal+WindowInsetsSides.Bottom))) {
             // Keep the input in one composition while the landscape collapses. Focus,
             // the selection and the software keyboard must survive the transition.
-            val panorama by animateDpAsState(if(home) 174.dp else 56.dp, tween(320),label="山谷")
+            val panorama = animateDpAsState(if(home) 174.dp else 56.dp, tween(if (still) 0 else 290, easing=CampEase),label="山谷")
             val status=WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-            val fieldHeight=if(lane==BookLane.Query) 62.dp else 0.dp
-            Box(Modifier.fillMaxWidth().heightIn(min=panorama+status+fieldHeight)) {
-                if(home || panorama>60.dp) Horizon(Modifier.fillMaxWidth().height(panorama+status+24.dp))
-                JournalHeader(lane.heading,::backToBooks,if(home || panorama>60.dp) Cloud else Pine,
+            val scenic by remember(home, panorama) { derivedStateOf { home || panorama.value > 60.dp } }
+            // Read animation values at measure time. Leave the editor and results composed.
+            Box(Modifier.fillMaxWidth().layout { measurable, constraints ->
+                val minHeight = (panorama.value + status).roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+                val header = measurable.measure(constraints.copy(minHeight = minHeight))
+                layout(header.width, header.height) { header.placeRelative(0, 0) }
+            }) {
+                if (scenic) Horizon(Modifier.fillMaxWidth().layout { measurable, constraints ->
+                    val h = (panorama.value + status + 24.dp).roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+                    val view = measurable.measure(constraints.copy(minHeight = h, maxHeight = h))
+                    layout(view.width, h) { view.placeRelative(0, 0) }
+                })
+                JournalHeader(lane.heading,::backToBooks,if(scenic) Cloud else Pine,
                     Modifier.padding(top=status)) {
-                    val ink=if(home || panorama>60.dp) Cloud else Pine
+                    val ink=if(scenic) Cloud else Pine
                     if(lane==BookLane.Query) {
                         Row(Modifier.height(44.dp).clip(CircleShape).clickable { panel="书源" }.padding(horizontal=11.dp),
                             verticalAlignment=Alignment.CenterVertically) {
@@ -173,23 +201,38 @@ fun SearchScreen(
                     } else {
                         Orb(Icons.Outlined.Refresh,"刷新",ink) {discover(lane,topic,lane==BookLane.Roam && isRandomExhausted)}
                     }
+                    if (goToShelf != null && !home) {
+                        BadgedBox(badge = {
+                            if (activeTransfers.isNotEmpty()) Badge(containerColor=Jade,contentColor=Cloud) {
+                                Text(activeTransfers.size.toString())
+                            }
+                        },modifier=Modifier.padding(end=6.dp)) {
+                            Orb(Icons.Outlined.MenuBook,"回到书架",ink,goToShelf)
+                        }
+                    }
                     experienceSwitch?.invoke()
                 }
-                if(lane==BookLane.Query) Box(Modifier.fillMaxWidth().padding(start=16.dp,end=16.dp,top=panorama+status,bottom=6.dp)) {
+                if (lane == BookLane.Query) Box(Modifier.fillMaxWidth().layout { measurable, constraints ->
+                    val top = (panorama.value + status).roundToPx().coerceAtMost(constraints.maxHeight)
+                    val view = measurable.measure(constraints.offset(vertical = -top))
+                    layout(view.width, view.height + top) { view.placeRelative(0, top) }
+                }.padding(start=16.dp, end=16.dp, bottom=6.dp)) {
                     ExploreField(value,{ value=it }, "书名或作者",{submit(value)},{
                         value="";submitted="";onCancelDiscoveryLoads();focus.clearFocus();top()
                     }, pending=busy,focused={typing=it},leading={
                         Box {
-                            Row(Modifier.heightIn(min=44.dp).clickable {fields=true}
+                            Row(Modifier.heightIn(min=48.dp).clip(CircleShape).campClick("选择搜索范围") {fields=true}
                                 .padding(start=13.dp,end=5.dp),verticalAlignment=Alignment.CenterVertically) {
                                 Word(field.label,14,Jade,bold=true)
                                 Icon(Icons.Outlined.ExpandMore,null,Modifier.size(18.dp),Jade)
                                 Spacer(Modifier.width(5.dp))
                                 Box(Modifier.size(1.dp,18.dp).background(Jade.copy(.2f)))
                             }
-                            DropdownMenu(expanded=fields,onDismissRequest={fields=false}) {
-                                FieldKind.entries.forEach { f -> DropdownMenuItem(text={Text(f.label)},
-                                    onClick={field=f;fields=false;top()},trailingIcon={if(field==f)Icon(Icons.Outlined.Check,null)}) }
+                            DropdownMenu(expanded=fields,onDismissRequest={fields=false},shape=CardForm,containerColor=Rice,shadowElevation=9.dp) {
+                                FieldKind.entries.forEach { f -> DropdownMenuItem(
+                                    modifier=Modifier.semantics {selected=field==f},
+                                    text={Word(f.label,15,if(field==f) Jade else Pine,bold=field==f)},
+                                    onClick={field=f;fields=false;top()},trailingIcon={if(field==f)Icon(Icons.Outlined.Check,null,tint=Jade)}) }
                             }
                         }
                     })
@@ -214,7 +257,7 @@ fun SearchScreen(
                     }
                 }
             }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(),state=scroll,
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().campScene(lane to topic,lane.ordinal, animateInitial=false),state=scroll,
                 contentPadding=PaddingValues(start=18.dp,end=18.dp,bottom=32.dp)) {
                 if(lane==BookLane.Query && value.isBlank()) {
                     if(searchHistory.isNotEmpty()) item("history"){
@@ -233,7 +276,7 @@ fun SearchScreen(
                     if(lane==BookLane.Query && local.isNotEmpty()) {
                         item("local") { Word("我的书架  ·  ${local.size}",18,Pine,Modifier.padding(vertical=12.dp),bold=true) }
                         items(local,key={"local-"+it.id}) {book ->
-                            Row(Modifier.fillMaxWidth().clip(CardForm).clickable{onBook(book)}.background(Pine.copy(.045f))
+                            Row(Modifier.fillMaxWidth().clip(CardForm).campClick("打开《${book.title}》"){onBook(book)}.background(Pine.copy(.045f))
                                 .padding(10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                                 Binding(book,Modifier.size(47.dp,66.dp))
                                 Column(Modifier.weight(1f)) { Word(book.title,17,Pine,lines=2,bold=true); Word(book.author,13,Moss) }
@@ -242,22 +285,42 @@ fun SearchScreen(
                             Spacer(Modifier.height(6.dp))
                         }
                     }
+                    if((lane==BookLane.Query && request) || lane==BookLane.Picks) item("source-summary") {
+                        SourceSummary(sourceStatus, lane == BookLane.Picks, busy, rows.size,
+                            onOpen = { panel = "书源" }, onStop = onCancelDiscoveryLoads)
+                    }
+                    if(cached.isNotEmpty()) {
+                        item("recent-catalog") {
+                            Word("本次浏览缓存  ·  ${cached.size}",16,Pine,Modifier.padding(vertical=12.dp),bold=true)
+                        }
+                        items(cached,key={"cached-"+it.sourceId+it.bookUrl}) { row ->
+                            val stored = byId[row.shelfKey]
+                            BookFindRow(row, stored, transfers[row.shelfKey], row.shelfKey in activeTransfers,
+                                {onOpenResult(row)}, {onAddResultToShelf(row)}, onBook)
+                        }
+                    }
                     if (lane==BookLane.Query && !request) {
                         item {
-                            Row(Modifier.fillMaxWidth().heightIn(min=58.dp).clickable {submit(value)},
+                            Row(Modifier.fillMaxWidth().heightIn(min=58.dp).campClick {submit(value)},
                                 verticalAlignment=Alignment.CenterVertically) {
                                 Icon(Icons.Outlined.Search,null,tint=Jade)
                                 Word("  搜索「${value.trim()}」",16,Jade,Modifier.weight(1f))
                                 Icon(Icons.Outlined.ArrowForward,null,tint=Jade)
                             }
                         }
-                    } else if (busy) {
-                        item { ExploreNotice(if(lane==BookLane.Query)"正在查找书源" else "正在找书","",busy=true,
-                            icon=Icons.Outlined.MenuBook) }
+                    } else if (cached.isNotEmpty() && rows.isEmpty()) {
+                        if(!busy) item { Word(report,14,Moss,Modifier.padding(vertical=12.dp),lines=4) }
+                    } else if (busy && rows.isEmpty()) {
+                        item { ExploreNotice(when(lane) {
+                            BookLane.Query -> "正在找「${value.trim()}」"
+                            BookLane.Roam -> "正在挑选新书"
+                            else -> "正在整理精选书单"
+                        },"",busy=true) }
                     } else if (rows.isEmpty()) {
                         item {
                             val narrowed=lane==BookLane.Query && results.isNotEmpty()
                             val heading=when {
+                                report.startsWith("已停止") -> "已停止等待"
                                 narrowed -> "没有符合这一条件的作品"
                                 lane==BookLane.Roam && isRandomExhausted -> "这轮已看完"
                                 report.contains("超时") || report.contains("暂时") || report.contains("失败") || report.contains("异常") ->
@@ -285,10 +348,12 @@ fun SearchScreen(
                                     Word(if(isRandomExhausted)"重新开始" else "换一批",14,Jade)
                                 }
                             }
-                            if(report.contains("部分")) Word(report,13,Moss,lines=2)
+                            if (report.contains("部分")) Word(report,13,Moss,lines=2)
                         }
                         itemsIndexed(rows,key={index,row->"${row.sourceId}/${row.bookUrl}/$index"}){_,row->
-                            BookFindRow(row,{onOpenResult(row)},{onAddResultToShelf(row)})
+                            val stored = byId[row.shelfKey]
+                            BookFindRow(row, stored, transfers[row.shelfKey], row.shelfKey in activeTransfers,
+                                {onOpenResult(row)}, {onAddResultToShelf(row)}, onBook)
                         }
                         if(lane==BookLane.Roam) item {
                             Capsule(if(isRandomExhausted)"重新开始" else "换一批",Jade,Cloud,Icons.Outlined.Shuffle,
@@ -309,14 +374,16 @@ fun SearchScreen(
                 if(panel!="书源") Choice("全部题材",topic=="全部"){ pick("全部") }
             }
             if(panel=="书源") {
-                Word("搜索会同时查询以下站点。部分站点超时，其他结果仍会保留。",14,Moss,lines=3)
-                bookSourceNames.forEach { (id,name) ->
-                    Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.MenuBook,null,Modifier.size(21.dp),tint=Jade)
-                        Word("  $name",16,Pine,Modifier.weight(1f))
-                        Word(if(id in setOf("ixdzs","ijjxs")) "站内搜索" else "列表检索",13,Moss)
+                val canRetry = lane==BookLane.Picks || (lane==BookLane.Query && request)
+                if (busy) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Word("已找到的书可以直接打开", 14, Moss, Modifier.weight(1f), lines = 2)
+                        TextButton(onClick = onCancelDiscoveryLoads) { Word("停止等待", 14, Jade, bold = true) }
                     }
-                }
+                } else Word(if (canRetry) "单独重试会保留其他站点的结果。" else "搜索后可以在这里查看各站结果。",14,Moss,lines=4)
+                SourceRows(sourceStatus,if(canRetry && !busy) {
+                    if (lane==BookLane.Picks) retryPicks else retrySource
+                } else null, onlyBrowse=lane==BookLane.Picks)
             } else {
                 TopicGrid(categories,pick)
                 Word("言情分类",18,Pine,bold=true)
@@ -330,18 +397,19 @@ fun SearchScreen(
 
 @Composable
 private fun TopicGrid(topics:List<String>,pick:(String)->Unit) {
+    val columns = if (LocalDensity.current.fontScale>1.15f || LocalConfiguration.current.screenWidthDp < 345) 2 else 3
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-        topics.chunked(3).forEach { row ->
+        topics.chunked(columns).forEach { row ->
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                 row.forEach {label->
                     Row(Modifier.weight(1f).heightIn(min=52.dp).clip(RoundedCornerShape(13.dp)).background(Color(0xFFFFFEFA))
-                        .border(.8.dp,Pine.copy(.12f),RoundedCornerShape(13.dp)).clickable{pick(label)}.padding(4.dp),
+                        .border(.8.dp,Pine.copy(.12f),RoundedCornerShape(13.dp)).campClick{pick(label)}.padding(4.dp),
                         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center) {
                         Icon(topicIcon(label),null,Modifier.size(17.dp),tint=Jade)
                         Word(" $label",13,Pine,lines=2,center=true)
                     }
                 }
-                repeat(3-row.size){Spacer(Modifier.weight(1f))}
+                repeat(columns-row.size){Spacer(Modifier.weight(1f))}
             }
         }
     }
@@ -350,7 +418,7 @@ private fun TopicGrid(topics:List<String>,pick:(String)->Unit) {
 @Composable
 private fun ExploreLandscape(title:String,evening:Boolean,modifier:Modifier,open:()->Unit){
     val sky=if(evening)listOf(Color(0xFF203256),Color(0xFF595486)) else listOf(Color(0xFF164B46),Color(0xFF5A9F8A))
-    Box(modifier.height(112.dp).clip(CardForm).background(Brush.linearGradient(sky)).clickable(onClick=open)) {
+    Box(modifier.height(112.dp).clip(CardForm).background(Brush.linearGradient(sky)).campClick(action=open)) {
         Canvas(Modifier.matchParentSize()) {
             val w=size.width
             val h=size.height
@@ -375,23 +443,35 @@ private fun ExploreLandscape(title:String,evening:Boolean,modifier:Modifier,open
             }
         }
         Row(Modifier.fillMaxWidth().padding(13.dp),verticalAlignment=Alignment.CenterVertically) {
-            Word(title,19,Cloud,Modifier.weight(1f),bold=true)
+            Word(title,if(LocalDensity.current.fontScale>1.20f) 16 else 19,Cloud,Modifier.weight(1f),bold=true)
             Icon(Icons.Outlined.ArrowOutward,null,Modifier.size(17.dp),tint=Gold)
         }
     }
 }
 
 @Composable
-private fun BookFindRow(row:SearchResult,open:()->Unit,add:()->Unit) {
-    Row(Modifier.fillMaxWidth().clip(CardForm).clickable(onClick=open).padding(vertical=12.dp),
+private fun BookFindRow(
+    row: SearchResult, stored: Book?, status: BookDownloadStatus?, busy: Boolean,
+    open: () -> Unit, add: () -> Unit, read: (Book) -> Unit
+) {
+    val action = bookAction(stored != null, busy, status?.state)
+    val still = LocalStill.current
+    Row(Modifier.fillMaxWidth().clip(CardForm).campClick("查看《${row.title}》详情",action=open).padding(vertical=12.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(75.dp,106.dp).shadow(5.dp,RoundedCornerShape(5.dp))) {
+        Box(Modifier.size(75.dp,106.dp).artOrigin(row.bookUrl).shadow(5.dp,RoundedCornerShape(5.dp))) {
             BookCoverImage(row.coverUrl,row.title,row.author,modifier=Modifier.fillMaxSize())
         }
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
             Word(row.title,18,Pine,lines=2,bold=true)
             Word(listOf(row.author,bookSourceNames[row.sourceId].orEmpty()).filter(String::isNotBlank).joinToString(" · "),13,Jade)
-            if(row.summary.isNotBlank()) Word(row.summary,13,Moss,lines=2)
+            if (action != BookAction.Add) {
+                val copy = when (action) {
+                    BookAction.Receiving -> status?.transferLabel() ?: "正在连接书源…"
+                    BookAction.Retry -> "下载未完成，点右侧重试"
+                    else -> "已在书架 · 可以阅读"
+                }
+                Word(copy, 13, if(action==BookAction.Retry) Color(0xFF9B4830) else Jade, lines=3)
+            } else if(row.summary.isNotBlank()) Word(row.summary,13,Moss,lines=2)
             else if(!row.latestChapter.isNullOrBlank()) Word(row.latestChapter.orEmpty(),13,Moss,lines=2)
             else {
                 val format=when {
@@ -404,8 +484,28 @@ private fun BookFindRow(row:SearchResult,open:()->Unit,add:()->Unit) {
                     .padding(horizontal=7.dp,vertical=3.dp))
             }
         }
-        IconButton(onClick=add,modifier=Modifier.size(44.dp).background(Jade.copy(.09f),CircleShape)){
-            Icon(Icons.Outlined.Add,"加入书架 ${row.title}",tint=Jade)
+        Box(Modifier.size(48.dp).campScene(action, animateInitial=false),contentAlignment=Alignment.Center) {
+            if (action == BookAction.Receiving) {
+                val part = status?.transferFraction()
+                val ring = Modifier.size(42.dp).semantics { contentDescription = "正在下载《${row.title}》" }
+                if (part != null) CircularProgressIndicator(progress={part},modifier=ring,color=Jade,
+                    strokeWidth=2.dp,trackColor=Jade.copy(.13f))
+                else if (!still) CircularProgressIndicator(ring,color=Jade,strokeWidth=2.dp)
+                Icon(Icons.Outlined.Download,null,Modifier.size(20.dp),tint=Jade)
+            } else {
+                val ready = action==BookAction.Open
+                val label = "${action.label}《${row.title}》"
+                val icon = when (action) {
+                    BookAction.Retry -> Icons.Outlined.Refresh
+                    BookAction.Open -> Icons.Outlined.MenuBook
+                    else -> Icons.Outlined.Add
+                }
+                Box(Modifier.fillMaxSize().clip(CircleShape).background(if(ready) Jade else Jade.copy(.09f))
+                    .campClick { if (ready && stored != null) read(stored) else add() },
+                    contentAlignment=Alignment.Center) {
+                    Icon(icon,label,Modifier.size(21.dp),tint=if(ready) Cloud else Jade)
+                }
+            }
         }
     }
     HorizontalDivider(color=Pine.copy(.1f))
@@ -414,7 +514,8 @@ private fun BookFindRow(row:SearchResult,open:()->Unit,add:()->Unit) {
 @Composable
 fun BookDetailScreen(result:SearchResult, detail:BookDetail?, onBack:()->Unit, onAddToShelf:()->Unit,
                      onAuthorClick:(String)->Unit={}, experienceSwitch:(@Composable ()->Unit)?=null,
-                     bottomBar:@Composable ()->Unit={}) {
+                     bottomBar:@Composable ()->Unit={},added:Book?=null,transfer:BookDownloadStatus?=null,
+                     busy:Boolean=false, open:()->Unit={}) {
     val title=detail?.book?.title?.takeIf(String::isNotBlank)?:result.title
     val author=detail?.book?.author?.takeIf(String::isNotBlank)?:result.author
     StarBars(true)
@@ -426,7 +527,7 @@ fun BookDetailScreen(result:SearchResult, detail:BookDetail?, onBack:()->Unit, o
                     Column(Modifier.fillMaxWidth().statusBarsPadding(),horizontalAlignment=Alignment.CenterHorizontally) {
                         JournalHeader("书籍详情",onBack,Cloud){experienceSwitch?.invoke()}
                         Spacer(Modifier.height(12.dp))
-                        Box(Modifier.size(126.dp,178.dp).shadow(15.dp,RoundedCornerShape(5.dp))) {
+                        Box(Modifier.size(126.dp,178.dp).artLanding(result.bookUrl).shadow(15.dp,RoundedCornerShape(5.dp))) {
                             BookCoverImage(detail?.book?.coverUrl?:result.coverUrl,title,author,modifier=Modifier.fillMaxSize())
                         }
                         Word(title,24,Pine,Modifier.padding(horizontal=20.dp).padding(top=16.dp),lines=5,bold=true,center=true)
@@ -461,9 +562,150 @@ fun BookDetailScreen(result:SearchResult, detail:BookDetail?, onBack:()->Unit, o
                 SourceCapability.EPUB_IMPORT in result.capabilities -> "可导入 EPUB"
                 else -> ""
             }
-            if(shouldShowOfflineCapabilityPanel(capability)) Word(capability,13,Moss,lines=2)
-            Capsule("加入书架",Jade,Cloud,Icons.Outlined.BookmarkAdd,Modifier.fillMaxWidth(),onAddToShelf)
+            val state = bookAction(added!=null, busy, transfer?.state)
+            if (state==BookAction.Add && shouldShowOfflineCapabilityPanel(capability)) Word(capability,13,Moss,lines=2)
+            if (state==BookAction.Receiving) {
+                val fraction = transfer?.transferFraction()
+                Word(transfer?.transferLabel() ?: "正在连接书源…",14,Jade,lines=2)
+                if (fraction != null) LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth(),color=Jade)
+                else if(!LocalStill.current) LinearProgressIndicator(Modifier.fillMaxWidth(),color=Jade)
+                TextButton(onClick=onBack) { Word("已加入书架，继续找书",14,Jade) }
+            } else {
+                if (state==BookAction.Retry) Word(transfer?.message?.ifBlank { "下载未完成" }?:"下载未完成",13,Moss,lines=2)
+                val ready=state==BookAction.Open
+                Capsule(state.label,Jade,Cloud,when(state) {
+                    BookAction.Open->Icons.Outlined.MenuBook
+                    BookAction.Retry->Icons.Outlined.Refresh
+                    else->Icons.Outlined.BookmarkAdd
+                },Modifier.fillMaxWidth().campScene(state, animateInitial=false),if(ready) open else onAddToShelf)
+            }
         }
         bottomBar()
     }
 }
+
+internal enum class SiteState { Idle, Pending, Ready, Stopped, Unavailable }
+
+internal fun siteState(text: String?) = when {
+    text == null || text == "无此分类" -> SiteState.Idle
+    text == "查询中" || text.startsWith("已找到 ") -> SiteState.Pending
+    text.startsWith("已停止") -> SiteState.Stopped
+    text.startsWith("找到 ") || text.startsWith("精选 ·") || text == "未匹配" -> SiteState.Ready
+    else -> SiteState.Unavailable
+}
+
+internal fun stoppedStatus(text: String) = when {
+    text == "查询中" -> "已停止"
+    text.startsWith("已找到 ") -> "已停止 · " + text.removePrefix("已找到 ")
+    else -> text
+}
+
+internal fun stoppedMessage(count: Int) = if (count > 0) "已停止等待，保留 $count 本" else "已停止等待，可单独重试书源。"
+
+private fun visibleSites(onlyBrowse: Boolean) = if (onlyBrowse)
+    bookSourceNames.filterKeys { it != "ixdzs" && it != "ijjxs" } else bookSourceNames
+
+private fun SiteState.tint() = when (this) {
+    SiteState.Ready -> Jade
+    SiteState.Pending -> Color(0xFF996017)
+    SiteState.Unavailable -> Color(0xFF99442F)
+    else -> Moss
+}
+
+internal fun sourceCaption(sites: List<SiteState>, busy: Boolean, count: Int): String {
+    val pending = sites.count { it == SiteState.Pending }
+    val ready = sites.count { it == SiteState.Ready }
+    val retry = sites.count { it == SiteState.Unavailable || it == SiteState.Stopped }
+    return when {
+        busy && pending > 0 && count > 0 -> "已找到 $count 本 · $pending 站查询中"
+        busy && pending > 0 -> "$pending 个书源查询中"
+        retry > 0 && count > 0 -> "书源  ·  保留 $count 本，$retry 个可重试"
+        retry > 0 && ready == 0 -> "书源  ·  $retry 个可重试"
+        retry > 0 -> "书源  ·  $ready 个已完成，$retry 个可重试"
+        ready == 0 -> "书源  ·  查看详情"
+        else -> "书源  ·  $ready 个已完成"
+    }
+}
+
+@Composable
+private fun SourceSummary(
+    states: Map<String, String>, onlyBrowse: Boolean, busy: Boolean, count: Int,
+    onOpen: () -> Unit, onStop: () -> Unit
+) {
+    val sites = visibleSites(onlyBrowse).keys.map { siteState(states[it]) }
+    val label = sourceCaption(sites, busy, count)
+    Row(Modifier.fillMaxWidth().clip(CardForm).background(Jade.copy(.065f)),
+        verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 56.dp).clickable(onClickLabel = "查看书源状态", onClick = onOpen)
+            .padding(start = 14.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Word(label, 14, Pine, lines = 2, bold = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    sites.forEach { site ->
+                        Box(Modifier.width(19.dp).height(3.dp).background(site.tint()
+                            .copy(if (site == SiteState.Idle) .24f else .86f), CircleShape))
+                    }
+                }
+            }
+            Icon(Icons.Outlined.ChevronRight, "查看书源状态", Modifier.size(20.dp), tint = Jade)
+        }
+        if (busy) {
+            Box(Modifier.width(1.dp).height(22.dp).background(Jade.copy(.18f)))
+            TextButton(onClick = onStop, modifier = Modifier.padding(horizontal = 5.dp)) {
+                Word("停止等待", 14, Jade, bold = true)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SourceRows(states: Map<String,String>, retry: ((String)->Unit)? = null, onlyBrowse:Boolean=false) {
+    visibleSites(onlyBrowse).forEach { (id, name) ->
+        val mode = when (id) {
+            "ijjxs" -> "仅检索"
+            "ixdzs" -> "站内搜索"
+            else -> "列表检索"
+        }
+        val text = states[id]
+        val state = siteState(text)
+        val ink = state.tint()
+        Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).padding(vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.size(34.dp).background(ink.copy(.09f), CircleShape), contentAlignment = Alignment.Center) {
+                if (state == SiteState.Pending && !LocalStill.current) {
+                    CircularProgressIndicator(Modifier.size(30.dp), color = ink, strokeWidth = 1.5.dp)
+                }
+                Word(name.take(1), 17, ink, brush = true)
+            }
+            Column(Modifier.weight(1.12f)) {
+                Word(name, 15, Pine, lines = 2, bold = true)
+                Word(mode, 12, Moss)
+            }
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                Word(text ?: "尚未查询", 13, ink, lines = 4, bold = state == SiteState.Ready)
+            }
+            if (retry != null) IconButton(onClick = { retry(id) }, modifier = Modifier.size(46.dp)) {
+                Icon(Icons.Outlined.Refresh, "重试$name", Modifier.size(21.dp), tint = Jade)
+            }
+        }
+        HorizontalDivider(color = Pine.copy(.10f))
+    }
+}
+
+internal enum class BookAction(val label:String) {
+    Add("加入书架"), Receiving("正在下载"), Retry("重试下载"), Open("打开阅读")
+}
+
+internal fun bookAction(stored:Boolean, busy:Boolean, state:DownloadState?): BookAction = when {
+    busy -> BookAction.Receiving
+    !stored -> BookAction.Add
+    state == DownloadState.Ready -> BookAction.Open
+    else -> BookAction.Retry
+}
+
+internal fun BookDownloadStatus.transferFraction(): Float? = when {
+    totalBytes > 0 -> downloadedBytes.toFloat() / totalBytes
+    totalChapters > 1 -> downloadedChapters.toFloat() / totalChapters
+    else -> null
+}?.coerceIn(0f,1f)

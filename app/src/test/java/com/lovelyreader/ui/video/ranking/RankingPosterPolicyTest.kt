@@ -12,6 +12,25 @@ import kotlinx.coroutines.runBlocking
 
 class RankingPosterPolicyTest {
     @Test
+    fun smallPostersKeepAllPixelsAndLargeOnesFitBeforeDecode() {
+        assertEquals(1, rankingPosterSampleSize(210, 295))
+        assertEquals(1, rankingPosterSampleSize(720, 960))
+        assertEquals(2, rankingPosterSampleSize(1440, 1920))
+        assertEquals(4, rankingPosterSampleSize(1441, 1920))
+        assertEquals(4, rankingPosterSampleSize(1440, 1921))
+        assertEquals(4, rankingPosterSampleSize(2000, 3000))
+        assertEquals(8, rankingPosterSampleSize(3282, 4096))
+    }
+
+    @Test
+    fun unreadableAndUnboundedPostersStayOnTheFallbackPath() {
+        assertNull(rankingPosterSampleSize(-1, -1))
+        assertNull(rankingPosterSampleSize(720, 0))
+        assertNull(rankingPosterSampleSize(Int.MAX_VALUE, 960))
+        assertNull(rankingPosterSampleSize(720, Int.MAX_VALUE))
+    }
+
+    @Test
     fun allowsOnlyApprovedHttpsPosterHosts() {
         assertTrue(isSafeRankingRemotePoster("https://commons.wikimedia.org/wiki/Special:FilePath/poster.jpg"))
         assertTrue(isSafeRankingRemotePoster("https://upload.wikimedia.org/wikipedia/zh/a/ab/poster.jpg"))

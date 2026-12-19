@@ -179,8 +179,38 @@ suspend fun safeCategoryBrowse(
     withTimeoutOrNull(timeoutMillis) { block() } ?: CategoryBrowseResult.Failure("请求超时")
 } catch (cancelled: CancellationException) {
     throw cancelled
+} catch (error: SourceRefusal) {
+    CategoryBrowseResult.Failure(error.reason)
 } catch (error: Throwable) {
     CategoryBrowseResult.Failure(error::class.java.simpleName)
+}
+
+// Bound the receiver independently of a socket which is still unwinding.
+// This worker belongs to the view model, never to a detached global scope.
+internal suspend fun receiveCategory(
+    owner: kotlinx.coroutines.CoroutineScope,
+    timeoutMillis: Long,
+    block: suspend () -> CategoryBrowseResult
+): CategoryBrowseResult {
+    val work = owner.async { safeCategoryBrowse(timeoutMillis, block) }
+    return try {
+        withTimeoutOrNull(timeoutMillis) { work.await() } ?: CategoryBrowseResult.Failure("请求超时")
+    } finally {
+        work.cancel()
+    }
+}
+
+internal fun browseIssue(reason: String): String = when (reason) {
+    "SocketTimeoutException", "请求超时" -> "连接超时"
+    "UnknownHostException" -> "域名未解析"
+    "SSLHandshakeException", "SSLException", "SSLPeerUnverifiedException" -> "安全连接失败"
+    "IOException", "ConnectException", "SocketException" -> "无法连接站点"
+    "IllegalArgumentException", "IllegalStateException" -> "站点跳转或响应异常"
+    else -> when {
+        reason.contains("结构") -> "站点内容已变化"
+        reason.any { it in '一'..'龥' } -> reason
+        else -> "请求失败"
+    }
 }
 
 data class DiscoveryEndpoint(

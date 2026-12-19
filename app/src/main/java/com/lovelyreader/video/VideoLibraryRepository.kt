@@ -227,11 +227,26 @@ class VideoLibraryRepository(
         task.copy(status = VideoDownloadStatus.FAILED, localUri = null)
     }
 
-    fun stableUrlHash(directUrl: String): String {
-        val normalized = normalizeUrl(directUrl)
-        return MessageDigest.getInstance("SHA-256")
-            .digest(normalized.toByteArray(Charsets.UTF_8))
-            .joinToString(separator = "") { byte -> "%02x".format(byte) }
+    fun stableUrlHash(directUrl: String) = videoDownloadHash(directUrl)
+
+    fun registerDownload(task: VideoDownloadTask, replaceHash: String?) {
+        if (replaceHash != null && downloads[replaceHash]?.status == VideoDownloadStatus.FAILED) downloads.remove(replaceHash)
+        downloads[task.directUrlHash] = task
+        persist()
+    }
+
+    fun applyDownloadStates(updated: List<VideoDownloadTask>) {
+        var changed = false
+        for (row in updated) {
+            val prior = downloads[row.directUrlHash] ?: continue
+            if (prior.systemDownloadId != null && prior.systemDownloadId != row.systemDownloadId) continue
+            val next = row.copy(progress = null)
+            if (prior != next) {
+                downloads[row.directUrlHash] = next
+                changed = true
+            }
+        }
+        if (changed) persist()
     }
 
     private fun selectSource(titleId: String, sourceId: String, persist: Boolean) {
@@ -361,10 +376,7 @@ class VideoLibraryRepository(
     private fun normalizeTitleName(value: String): String =
         value.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
 
-    private fun normalizeUrl(url: String): String {
-        val raw = url.trim().takeIf(String::isNotEmpty) ?: throw IllegalArgumentException("Direct URL is required")
-        return runCatching { URI(raw).normalize().toASCIIString() }.getOrDefault(raw)
-    }
+
 }
 
 data class VideoRecentViewing(

@@ -59,7 +59,9 @@ class ZxcsSourceTest {
     @Test
     fun mapsRankingPeriodsToAvailablePages() {
         assertEquals("https://zxcs.zip/rank/topdownload", source.rankingUrl(RankingPeriod.MONTH))
-        assertEquals("https://zxcs.zip/rank/postdate", source.rankingUrl(RankingPeriod.YEAR))
+        assertEquals(null, source.rankingUrl(RankingPeriod.YEAR))
+        assertFalse(source.searchableUrls.any { it.endsWith("/postdate") })
+        assertTrue("https://zxcs.zip/rank/toppraise" in source.searchableUrls)
         assertEquals("https://zxcs.zip/rank/topdownload", source.rankingUrl(RankingPeriod.TOTAL))
     }
 

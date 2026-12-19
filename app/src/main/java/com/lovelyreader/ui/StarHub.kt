@@ -1,5 +1,10 @@
 package com.lovelyreader.ui
 
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,16 +63,31 @@ internal fun StarBar(tab: StarTab, select: (StarTab) -> Unit) {
     val paper = tab == StarTab.Shelf
     val accent = if (paper) Jade else Gold
     val bg = when(tab) { StarTab.Shelf->Rice; StarTab.Shows->Cinema; else->NightSky }
+    val still = LocalStill.current
+    val rail = animateFloatAsState(tab.ordinal.toFloat(), tween(if(still) 0 else 285, easing=CampEase), label="导航位置")
     Row(Modifier.fillMaxWidth().background(bg).navigationBarsPadding().heightIn(min=64.dp)
-        .drawBehind { drawLine(accent.copy(.17f),Offset.Zero,Offset(size.width,0f),1.dp.toPx()) }) {
+        .drawBehind {
+            drawLine(accent.copy(.15f),Offset.Zero,Offset(size.width,0f),1.dp.toPx())
+            val step = size.width / StarTab.entries.size
+            val x = step * (rail.value + .5f)
+            val r = 1.6.dp.toPx()
+            drawRoundRect(accent, Offset(x-14.dp.toPx(),0f), Size(28.dp.toPx(),r*2), CornerRadius(r,r))
+            drawCircle(Brush.radialGradient(listOf(accent.copy(.13f),Color.Transparent),
+                center=Offset(x,0f),radius=step*.51f),step*.51f,Offset(x,0f))
+        }) {
         StarTab.entries.forEach { item ->
             val active = tab == item
-            val color = if(active) accent else if(paper) Pine.copy(.72f) else Mist
-            Column(Modifier.weight(1f).clickable { select(item) }.padding(bottom=6.dp),
+            val color = if(active) accent else if(paper) Pine.copy(.82f) else Mist
+            val lift = animateFloatAsState(if(active) 1f else 0f,tween(if(still) 0 else 215),label="导航选中")
+            Column(Modifier.weight(1f).semantics { selected=active }.campClick(role=Role.Tab) {
+                select(item)
+            }.padding(top=8.dp,bottom=7.dp),
                 horizontalAlignment=Alignment.CenterHorizontally, verticalArrangement=Arrangement.spacedBy(3.dp)) {
-                Box(Modifier.size(26.dp,3.dp).background(if(active) accent else Color.Transparent,CircleShape))
-                Spacer(Modifier.height(1.dp))
-                Icon(item.icon,null,Modifier.size(23.dp),color)
+                Icon(item.icon,null,Modifier.size(23.dp).graphicsLayer {
+                    scaleX = 1f + .08f * lift.value
+                    scaleY = scaleX
+                    translationY = -1.dp.toPx() * lift.value
+                },color)
                 Word(item.title,12,color,bold=active)
             }
         }
@@ -97,6 +117,34 @@ internal fun StarBars(dark: Boolean, barColor: Color = if(dark) NightSky else Ri
     }
 }
 
+// Only the local grid can be prepared before its first visit. Never prefetch a
+// remote cover, a network-backed screen, or a player. The unplaced grid cannot
+// draw or receive a tap. Its state is reused when the user opens the shelf.
+@Composable
+private fun HubPage(
+    shelfVisible: Boolean, prepareShelf: Boolean,
+    shelf: @Composable () -> Unit, current: @Composable () -> Unit
+) {
+    val duringLaunch = LocalPreparingCamp.current
+    var prepared by remember { mutableStateOf(duringLaunch && prepareShelf) }
+    if (prepared && !prepareShelf) SideEffect { prepared = false }
+    val preload = prepareShelf && prepared
+    androidx.compose.ui.layout.Layout(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            if (shelfVisible || preload) {
+                Box(if (preload) Modifier.clearAndSetSemantics {} else Modifier) { shelf() }
+            }
+            if (!shelfVisible) Box { current() }
+        }
+    ) { children, constraints ->
+        val visible = if (shelfVisible) children.first() else children.last()
+        val page = visible.measure(constraints)
+        if (preload && children.size == 2) children.first().measure(constraints)
+        layout(page.width, page.height) { page.placeRelative(0, 0) }
+    }
+}
+
 @Composable
 internal fun StarHub(
     tab: StarTab, select: (StarTab) -> Unit,
@@ -109,8 +157,14 @@ internal fun StarHub(
     val sort by library.shelfSortMode.collectAsState()
     val last by library.lastReaderBookId.collectAsState()
     val sorted = remember(books,sort) { library.sortBooks(books,sort) }
-    val lead = books.find { it.id == last } ?: books.find { it.id == prefs.lastBook }
-        ?: sorted.maxByOrNull { library.progressFor(it.id) }
+    val statuses by library.downloadStatuses.collectAsState()
+    val active by library.downloadingBookIds.collectAsState()
+    val resumeId = prefs.lastBook
+    val lead = remember(sorted, last, resumeId, statuses, active) {
+        val ready = sorted.filter { it.id !in active && statuses[it.id]?.state==DownloadState.Ready }
+        ready.find { it.id==last } ?: ready.find { it.id==resumeId }
+            ?: ready.maxByOrNull { library.progressFor(it.id) } ?: sorted.firstOrNull()
+    }
     val recent by dramas.recentViewingHistory.collectAsState()
     val watches by dramas.watchlist.collectAsState()
     val shows = remember(recent,watches) { starShows(recent,watches) }
@@ -166,33 +220,64 @@ internal fun StarHub(
     if (library.libraryError || !library.libraryReady) {
         Box(Modifier.fillMaxSize().background(NightSky),contentAlignment=Alignment.Center) {
             if(library.libraryError) Capsule("书架读取失败，重新载入", Gold, NightSky, Icons.Outlined.Refresh, action=library::restoreOnStartup)
-            else CircularProgressIndicator(color=Gold)
+            else if (LocalStill.current) Word("正在整理书架", 15, Gold) else CircularProgressIndicator(color=Gold)
         }
         return
     }
     Column(Modifier.fillMaxSize().background(if (tab==StarTab.Shelf) Rice else if(tab==StarTab.Shows) Cinema else NightSky)
         .statusBarsPadding().displayCutoutPadding()) {
-        Box(Modifier.weight(1f)) {
+        Box(Modifier.weight(1f).clipToBounds().campScene(tab to roaming,tab.ordinal, animateInitial=false, fullPage=true)) {
             val holder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
-            holder.SaveableStateProvider(tab.name) {
-                when (tab) {
-                    StarTab.Camp -> CampPage(lead,lead?.let { library.progressFor(it.id) } ?: 0,shows.firstOrNull(),
-                        library::openNotes,{select(StarTab.Trail)},search,browse,resume,openShow)
-                    StarTab.Shelf -> if(roaming && sorted.isNotEmpty()) Roam(sorted,{roaming=false},resume,{ managing=it })
-                        else ShelfPage(sorted,lead,library,resume,search,
-                            { if(!importing) txt.launch(arrayOf("text/plain","application/octet-stream")) },
-                            {if(sorted.isEmpty()) search() else roaming=true},
-                            {select(StarTab.Trail)}, {managing=it})
-                    StarTab.Shows -> ShowPage(shows,dramas,browse,
-                        {onDrama(DramaPage.Rankings)},{dramas.refreshDownloads();onDrama(DramaPage.Downloads)},
-                        chooseVideo, openShow)
-                    StarTab.Trail -> StarTrail(sorted,shows,library,prefs,library::openNotes,onRead,openShow,chooseVideo)
+            val inGallery = tab==StarTab.Shelf && roaming && sorted.isNotEmpty()
+            val allowWarmup = remember(sorted) {
+                sorted.isNotEmpty() && sorted.all { it.coverUrl.isNullOrBlank() } &&
+                    Runtime.getRuntime().maxMemory() >= 192L * 1024 * 1024
+            }
+            HubPage(
+                shelfVisible = tab == StarTab.Shelf && !inGallery,
+                prepareShelf = tab == StarTab.Camp && allowWarmup && active.isEmpty(),
+                shelf = {
+                    holder.SaveableStateProvider(StarTab.Shelf.name) {
+                        ShelfPage(sorted, lead, library, resume, search,
+                            { if (!importing) txt.launch(arrayOf("text/plain", "application/octet-stream")) },
+                            { if (sorted.isEmpty()) search() else roaming = true },
+                            { select(StarTab.Trail) }, { managing = it })
+                    }
+                }
+            ) {
+                holder.SaveableStateProvider(if(inGallery) "gallery" else tab.name) {
+                    when (tab) {
+                        StarTab.Camp -> CampPage(lead,lead?.let { library.progressFor(it.id) } ?: 0,shows.firstOrNull(),
+                            library::openNotes,{select(StarTab.Trail)},search,browse,resume,openShow,
+                            lead?.let { statuses[it.id] },lead?.id in active,{select(StarTab.Shelf)})
+                        StarTab.Shelf -> Roam(sorted,{roaming=false},resume,{ managing=it })
+                        StarTab.Shows -> ShowPage(shows,dramas,browse,
+                            {onDrama(DramaPage.Rankings)},{dramas.refreshDownloads();onDrama(DramaPage.Downloads)},
+                            chooseVideo, openShow, { name -> dramas.search(name); onDrama(DramaPage.Home) },
+                            details={ item ->
+                                val title = item.detailTitle
+                                if (title!=null) {
+                                    dramas.openTitle(title)
+                                    onDrama(DramaPage.Detail)
+                                } else {
+                                    dramas.search(item.name)
+                                    onDrama(DramaPage.Home)
+                                }
+                            })
+                        StarTab.Trail -> StarTrail(sorted,shows,library,prefs,library::openNotes,onRead,openShow,chooseVideo)
+                    }
                 }
             }
         }
         StarBar(tab) { roaming=false;select(it) }
     }
-    if(importing) AlertDialog(onDismissRequest={},confirmButton={},text={Text("正在整理章节…")})
+    if(importing) androidx.compose.ui.window.Dialog(onDismissRequest={}) {
+        Row(Modifier.fillMaxWidth().clip(CardForm).background(Rice).padding(24.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(18.dp)) {
+            Icon(Icons.Outlined.MenuBook,null,tint=Jade)
+            Word("正在整理章节…",17,Pine,lines=2)
+        }
+    }
     managing?.let { book ->
         ManageBook(book,{managing=null}) {
             prefs.forget(book)
@@ -205,13 +290,22 @@ internal fun StarHub(
 
 @Composable
 private fun CampPage(book:Book?, percent:Int, show: StarShow?, settings:()->Unit, trail:()->Unit,
-                     search:()->Unit, browse:()->Unit, read:(Book)->Unit, watch:(StarShow)->Unit) {
+                     search:()->Unit, browse:()->Unit, read:(Book)->Unit, watch:(StarShow)->Unit,
+                     status:BookDownloadStatus?, downloading:Boolean, shelf:()->Unit) {
     val prefs=LocalStars.current
     var date by remember { mutableStateOf(Date()) }
     LaunchedEffect(Unit) { while(true) { delay(60000);date=Date() } }
     val hour=SimpleDateFormat("H",Locale.CHINA).format(date).toInt()
     val hello=when(hour) { in 5..10->"早上好"; in 11..13->"中午好";in 14..17->"下午好";else->"晚上好" }
-    val resume = { if (book!=null) read(book) else search() }
+    val resume = { when { downloading -> shelf(); book!=null -> read(book); else -> search() } }
+    val caption = when {
+        book == null -> "我的书架"
+        downloading -> "查看下载"
+        status?.state == DownloadState.Failed -> "重试下载"
+        status?.state == DownloadState.NotStarted -> "继续下载"
+        percent==0 -> "开始阅读"
+        else -> "继续阅读"
+    }
     val play = { if (show!=null) watch(show) else browse() }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val skyHeight = minOf(maxWidth*1.04f,(maxHeight-256.dp).coerceAtLeast(258.dp),420.dp)
@@ -231,7 +325,7 @@ private fun CampPage(book:Book?, percent:Int, show: StarShow?, settings:()->Unit
                 }
                 Row(Modifier.align(Alignment.BottomEnd).padding(end=18.dp,bottom=9.dp).clip(CircleShape)
                     .background(NightSky.copy(.54f)).border(.6.dp,Gold.copy(.32f),CircleShape)
-                    .clickable(onClick=prefs::changeScene).padding(horizontal=13.dp,vertical=7.dp),
+                    .campClick("切换风景",action=prefs::changeScene).padding(horizontal=13.dp,vertical=7.dp),
                     verticalAlignment=Alignment.CenterVertically) {
                     Icon(Icons.Outlined.AutoAwesome,null,Modifier.size(14.dp),Gold)
                     Word("  "+listOf("极光雪夜","山谷晨曦","湖畔星火")[prefs.scene],12)
@@ -241,8 +335,12 @@ private fun CampPage(book:Book?, percent:Int, show: StarShow?, settings:()->Unit
                 Section("故事继续","全部足迹",action=trail)
                 Column(Modifier.clip(CardForm).background(Brush.linearGradient(listOf(Color(0xFF213448),Color(0xFF111C2D))))
                     .border(.7.dp,Gold.copy(.18f),CardForm)) {
-                    StoryRow(if(book!=null)"继续阅读" else "我的书架", book?.title?:"去找一本好书",
-                        book?.let { "已读 $percent%   ·   "+it.author }?:"搜书、看榜单或导入 TXT",Icons.Outlined.MenuBook,resume) {
+                    StoryRow(caption, book?.title?:"去找一本好书",when {
+                        book==null -> "搜书、看榜单或导入 TXT"
+                        downloading -> status?.transferLabel() ?: "正在下载…"
+                        status?.state==DownloadState.Failed -> "下载未完成"
+                        else -> "已读 $percent%   ·   "+book.author
+                    },Icons.Outlined.MenuBook,resume) {
                         if(book!=null) Binding(book,Modifier.fillMaxSize()) else Icon(Icons.Outlined.AutoStories,null,Modifier.size(32.dp),Gold)
                     }
                     HorizontalDivider(Modifier.padding(horizontal=14.dp),color=Mist.copy(.15f))
@@ -258,13 +356,14 @@ private fun CampPage(book:Book?, percent:Int, show: StarShow?, settings:()->Unit
 
 @Composable
 internal fun StoryRow(kind:String,title:String,meta:String,icon:ImageVector,action:()->Unit,cover:@Composable ()->Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick=action).padding(horizontal=13.dp,vertical=10.dp),
+    Row(Modifier.fillMaxWidth().campClick(action=action).padding(horizontal=13.dp,vertical=10.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(13.dp)) {
         Box(Modifier.size(51.dp,71.dp),contentAlignment=Alignment.Center){cover()}
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+            val large = androidx.compose.ui.platform.LocalDensity.current.fontScale>1.18f
             Word(kind,12,Gold)
-            Word(title,20,bold=true)
-            Word(meta,12,Mist)
+            Word(title,if (large) 17 else 20,lines=2,bold=true)
+            Word(meta,12,Mist,lines=if(large)2 else 1)
         }
         Box(Modifier.size(37.dp).background(Gold,CircleShape),contentAlignment=Alignment.Center) {
             Icon(icon,null,Modifier.size(20.dp),NightSky)

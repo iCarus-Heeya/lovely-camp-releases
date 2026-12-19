@@ -46,6 +46,8 @@ internal object VideoLibraryJson {
                     put("sourceId", task.sourceId)
                     put("episodeId", task.episodeId)
                     put("directUrlHash", task.directUrlHash)
+                    put("titleName", task.titleName)
+                    put("episodeLabel", task.episodeLabel)
                     task.systemDownloadId?.let { put("systemDownloadId", it) }
                     put("status", task.status.name)
                     task.localUri?.let { put("localUri", it) }
@@ -183,6 +185,8 @@ internal object VideoLibraryJson {
             sourceId = sourceId,
             episodeId = episodeId,
             directUrlHash = directUrlHash,
+            titleName = optString("titleName"),
+            episodeLabel = optString("episodeLabel"),
             systemDownloadId = if (has("systemDownloadId")) optLong("systemDownloadId") else null,
             status = status,
             localUri = optString("localUri").trim().takeIf(String::isNotEmpty)

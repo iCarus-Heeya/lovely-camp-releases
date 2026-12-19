@@ -63,26 +63,87 @@ internal fun InputStream.readBounded(limit: Int): ByteArray {
 
 // Only the existing label field is extended. Old bookmarks keep their chapter URL and label.
 internal data class StarMark(val page: Int, val quote: String, val anchor: String = "") {
-    fun label() = "星野@$page@${anchor.take(24)}@${quote.take(180)}"
+    fun label(): String {
+        val text = anchor.take(24)
+        return "星野2@$page@${text.length}@$text${quote.take(180)}"
+    }
+
     companion object {
         fun read(mark: Bookmark): StarMark? {
             val parts = mark.label.split('@', limit = 4)
-            if (parts.size != 4 || parts[0] != "星野") return null
+            if (parts.size != 4) return null
             val page = parts[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+            if (parts[0] == "星野2") {
+                val n = parts[2].toIntOrNull()?.takeIf { it in 0..minOf(24,parts[3].length) } ?: return null
+                return StarMark(page, parts[3].drop(n), parts[3].take(n))
+            }
+            if (parts[0] != "星野") return null
+            // Old extracts duplicated the first 24 characters. Recover embedded separators
+            // only if the complete prefix matches. Old page-only marks end in a separator.
+            val raw = parts[2] + "@" + parts[3]
+            for (n in minOf(24,raw.lastIndex) downTo parts[2].length + 1) {
+                if (raw[n] != '@') continue
+                val text = raw.drop(n + 1)
+                if (text.isNotEmpty() && text.take(24) == raw.take(n)) return StarMark(page,text,raw.take(n))
+            }
+            if (raw.endsWith("@") && raw.length <= 25) return StarMark(page,"",raw.dropLast(1))
             return StarMark(page, parts[3], parts[2])
         }
     }
 }
 
+internal fun readerPercent(page: Int, count: Int): Int = when {
+    count <= 1 -> 0
+    page >= count - 1 -> 100
+    else -> kotlin.math.round(100f * page / (count - 1)).toInt().coerceIn(0,99)
+}
+
 internal fun markDestination(mark: StarMark, pages: List<String>): Int {
     val nearest = mark.page.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
     if (mark.anchor.isBlank() || pages.getOrNull(nearest)?.contains(mark.anchor) == true) return nearest
-    return pages.indices.filter { pages[it].contains(mark.anchor) }.minByOrNull { kotlin.math.abs(it - nearest) } ?: nearest
+    for (distance in 0..maxOf(nearest, pages.lastIndex-nearest)) {
+        for (index in intArrayOf(nearest-distance,nearest+distance)) {
+            val page = pages.getOrNull(index) ?: continue
+            if (page.contains(mark.anchor)) return index
+            // The old line may now run across a page break.
+            val suffix = page.takeLast(mark.anchor.length)
+            if (index < pages.lastIndex) {
+                val across = (suffix + pages[index+1].take(mark.anchor.length)).indexOf(mark.anchor)
+                if (across in 0 until suffix.length) return index
+            }
+        }
+    }
+    return nearest
+}
+
+// Default decoration is deterministic for a work, independent of shelf order.
+// Explicit jacket choices always keep their original pattern and colour.
+internal data class JacketDesign(val pattern: Int, val palette: Int, val phase: Float)
+
+internal fun jacketDesign(name: String, author: String, variant: Int = -1): JacketDesign {
+    val seed = (name + "|" + author).hashCode()
+    val mixed = (seed xor (seed ushr 16)) * 0x45d9f3b
+    val bits = (mixed xor (mixed ushr 16)) and Int.MAX_VALUE
+    val manual = variant in 0..5
+    val motif = when {
+        manual -> variant
+        "灯塔" in name || "航海" in name || "海岸" in name -> 4
+        "月" in name -> 5
+        name.any { it in "星宙辰宇" } -> 1
+        name.any { it in "花林草枝叶树" } -> 0
+        name.any { it in "山峰岭雪" } -> 2
+        "都市" in name || "城" in name -> 3
+        else -> bits % 6
+    }
+    return JacketDesign(motif, if(manual) variant else (bits ushr 8) % 12, (bits and 255) / 256f)
 }
 
 internal data class StarShow(val recent: VideoRecentViewing?, val watch: VideoWatchItem?) {
     val name get() = recent?.titleName ?: requireNotNull(watch).title.name
     val art get() = watch?.title?.posterUrl ?: recent?.posterUrl
+    val detailTitle get() = watch?.title ?: recent?.takeIf {
+        com.lovelyreader.video.videoPageRoute(it.titleDetailUrl)!=null
+    }?.let { com.lovelyreader.video.VideoTitle(it.titleId,it.titleName,it.titleDetailUrl,it.posterUrl) }
     val seen get() = recent?.let {
         listOfNotNull(it.episodeLabel?.takeIf(String::isNotBlank) ?: "继续看",
             it.positionMillis.takeIf { time -> time > 0 }?.let(::starClock)).joinToString("  ·  ")

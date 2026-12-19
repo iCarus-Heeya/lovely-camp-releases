@@ -19,10 +19,15 @@ class ChapterContentFilePersistence(context: Context) {
     private val offlineFile = { bookId: String -> File(offlineDir, "$bookId.txt") }
     private val partialFile = { bookId: String -> File(partialDir, "$bookId.txt") }
 
-    suspend fun saveOfflineChapters(chapters: List<OfflineChapter>) = withContext(Dispatchers.IO) {
+    fun removeBook(id:String, offline:Boolean, partial:Boolean) {
+        if (offline) offlineFile(id).delete()
+        if (partial) partialFile(id).delete()
+    }
+
+    suspend fun saveOfflineChapters(chapters: List<OfflineChapter>, prune: Boolean = true) = withContext(Dispatchers.IO) {
         // 先清理已不在列表中的旧文件
         val activeIds = chapters.map { it.bookId }.toSet()
-        offlineDir.listFiles()?.forEach { file ->
+        if (prune) offlineDir.listFiles()?.forEach { file ->
             if (file.nameWithoutExtension !in activeIds) {
                 file.delete()
             }
@@ -41,11 +46,11 @@ class ChapterContentFilePersistence(context: Context) {
         }
     }
 
-    suspend fun savePartialChapters(chapters: List<OfflineChapter>) = withContext(Dispatchers.IO) {
+    suspend fun savePartialChapters(chapters: List<OfflineChapter>, prune: Boolean = true) = withContext(Dispatchers.IO) {
         // 按 bookId 分组，每本书一个文件
         val byBook = chapters.groupBy { it.bookId }
         val activeIds = byBook.keys
-        partialDir.listFiles()?.forEach { file ->
+        if (prune) partialDir.listFiles()?.forEach { file ->
             if (file.nameWithoutExtension !in activeIds) {
                 file.delete()
             }

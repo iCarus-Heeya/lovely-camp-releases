@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -42,14 +43,16 @@ fun BookCoverImage(
     val context = LocalContext.current
     val fixtureAsset = url?.takeIf { it.startsWith("fixture://") }?.removePrefix("fixture://")
     val safeUrl = url?.takeIf(::isSafeBookCoverUrl)
-    val bitmap = produceState<Bitmap?>(initialValue = null, safeUrl, fixtureAsset) {
-        value = fixtureAsset?.let { asset ->
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    context.assets.open("fixture/$asset").use { BitmapFactory.decodeStream(it) }
-                }.getOrNull()
-            }
-        } ?: safeUrl?.let { loadBookCover(it) }
+    val bitmap = key(safeUrl, fixtureAsset) {
+        produceState<Bitmap?>(initialValue = safeUrl?.let(bookCoverCache::get)) {
+            if (value == null) value = fixtureAsset?.let { asset ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.assets.open("fixture/$asset").use { BitmapFactory.decodeStream(it) }
+                    }.getOrNull()
+                }
+            } ?: safeUrl?.let { loadBookCover(it) }
+        }
     }.value
 
     if (bitmap != null) {

@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.*
@@ -108,11 +110,11 @@ internal fun Context.tip(msg: String) = Toast.makeText(this,msg,Toast.LENGTH_SHO
 
 @Composable
 internal fun PersonalJacket(book: Book, prefs: StarPreferences) {
-    val image by produceState<ImageBitmap?>(null, book.id, prefs.edition) {
+    val image by key(book.id, prefs.edition) { produceState<ImageBitmap?>(null) {
         value = withContext(Dispatchers.IO) {
             runCatching { prefs.cover(book).openRead().use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }.getOrNull()
         }
-    }
+    } }
     val bitmap = image
     if (bitmap == null) Foil(book.title,book.author,modifier=Modifier.fillMaxSize())
     else Image(bitmap,book.title,Modifier.fillMaxSize(),contentScale = ContentScale.Crop)
@@ -136,30 +138,43 @@ internal fun ManageBook(book: Book, onDismiss: () -> Unit, onRemove: () -> Unit)
             finally { saving=false }
         }
     }
-    if (remove) AlertDialog(onDismissRequest={remove=false},title={Text("从书架移除《${book.title}》？")},
+    if (remove) AlertDialog(containerColor=Rice,titleContentColor=Pine,textContentColor=Pine,onDismissRequest={remove=false},title={Text("从书架移除《${book.title}》？")},
         text={Text("这本书的阅读进度、书签和离线正文也会移除。设备上的原文件会保留。")},
-        confirmButton={TextButton(onClick=onRemove){Text("确认移除")}},
-        dismissButton={TextButton(onClick={remove=false}){Text("取消")}})
-    else AlertDialog(containerColor=Rice,onDismissRequest={if(!saving) onDismiss()},
-        title={Word(book.title,21,Pine,lines=2)}, text={
-            Column(Modifier.verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) {
-                Word(book.author,14,Jade)
-                Spacer(Modifier.height(12.dp))
-                Binding(book,Modifier.size(104.dp,150.dp),choice)
-                Row(Modifier.fillMaxWidth().padding(vertical=14.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                    repeat(6) { i ->
-                        Box(Modifier.weight(1f).aspectRatio(.67f).border(if (choice==i) 2.dp else 0.dp,
-                            if(choice==i) Jade else Color.Transparent).padding(3.dp).clickable { choice=i }) {
-                            Foil(book.title,book.author,i,modifier=Modifier.fillMaxSize(),title=false)
+        confirmButton={TextButton(onClick=onRemove){Word("确认移除",15,Color(0xFF9D4640),bold=true)}},
+        dismissButton={TextButton(onClick={remove=false}){Word("取消",15,Jade)}})
+    else CampSheet("书籍装帧",false,{ if(!saving) onDismiss() }) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(18.dp)) {
+                Binding(book,Modifier.size(106.dp,151.dp).campScene(choice, animateInitial=false),choice)
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp)) {
+                    Word(book.title,20,Pine,lines=4,bold=true)
+                    Word(book.author,14,Jade,lines=2)
+                    TextButton(enabled=!saving,onClick={upload.launch(arrayOf("image/*"))}){Word("选择自己的图片",14,Jade,lines=2)}
+                }
+            }
+            val labels=listOf("青枝","星仪","晚山","夜城","灯塔","月相")
+            Column(Modifier.padding(vertical=14.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+                labels.indices.chunked(3).forEach { options ->
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        options.forEach { i ->
+                            Column(Modifier.weight(1f).clip(CardForm).background(if(choice==i) Jade.copy(.12f) else Color.Transparent)
+                                .semantics { selected = choice==i }.campClick(role=androidx.compose.ui.semantics.Role.RadioButton) {choice=i}.padding(7.dp),
+                                horizontalAlignment=Alignment.CenterHorizontally) {
+                                Foil(book.title,book.author,i,modifier=Modifier.size(48.dp,68.dp),title=false)
+                                Word(labels[i],13,if(choice==i) Jade else Pine,Modifier.padding(top=5.dp),bold=choice==i)
+                            }
                         }
                     }
                 }
-                Row {
-                    TextButton(onClick={choice=-1}){Text("默认装帧")}
-                    TextButton(enabled=!saving,onClick={upload.launch(arrayOf("image/*"))}){Text("用自己的图片")}
-                }
-                TextButton(enabled=!saving,onClick={remove=true}){Text("移出书架",color=Color(0xFF9D4640))}
             }
-        },confirmButton={TextButton(enabled=!saving,onClick={prefs.setStyle(book,choice);onDismiss()}){Text("保存封面")}},
-        dismissButton={TextButton(enabled=!saving,onClick=onDismiss){Text("取消")}})
+            Capsule(if(saving)"正在保存…" else "保存封面",Jade,Cloud,modifier=Modifier.fillMaxWidth()){
+                if(!saving){prefs.setStyle(book,choice);onDismiss()}
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                TextButton(onClick={choice=-1}){Word("默认装帧",14,Jade)}
+                TextButton(enabled=!saving,onClick={remove=true}){Word("移出书架",14,Color(0xFF9D4640))}
+            }
+        }
+    }
+
 }

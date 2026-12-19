@@ -7,7 +7,7 @@ interface DownloadGateway {
 }
 
 sealed interface DownloadResult {
-    data object Accepted : DownloadResult
+    data class Accepted(val systemId: Long) : DownloadResult
     data object Rejected : DownloadResult
 }
 
@@ -34,3 +34,32 @@ class VideoDownloadCoordinator(
         return gateway.download(url)
     }
 }
+
+internal fun videoDownloadHash(raw: String): String {
+    val url = raw.trim()
+    require(url.isNotEmpty())
+    val normalized = runCatching { URI(url).normalize().toASCIIString() }.getOrDefault(url)
+    return java.security.MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray())
+        .joinToString("") { "%02x".format(it) }
+}
+
+internal data class DownloadObservation(val id: Long, val hash: String, val status: VideoDownloadStatus,
+    val uri: String? = null, val progress: Int? = null)
+
+internal fun reconcileDownloads(tasks: List<VideoDownloadTask>, rows: List<DownloadObservation>): List<VideoDownloadTask> {
+    val byHash = rows.groupBy { it.hash }
+    return tasks.map { task ->
+        val matches = byHash[task.directUrlHash].orEmpty()
+        val row = if (task.systemDownloadId != null) matches.firstOrNull { it.id == task.systemDownloadId }
+            else matches.maxWithOrNull(compareBy<DownloadObservation> { it.status == VideoDownloadStatus.COMPLETED }.thenBy { it.id })
+        val success = row?.status == VideoDownloadStatus.COMPLETED && row.uri?.startsWith("content://") == true
+        val state = if (!success && row?.status == VideoDownloadStatus.COMPLETED) VideoDownloadStatus.FAILED
+            else row?.status ?: VideoDownloadStatus.FAILED
+        task.copy(systemDownloadId=row?.id ?: task.systemDownloadId, status=state,
+            localUri=if(success) row?.uri else null, progress=row?.progress)
+    }
+}
+
+internal fun List<VideoDownloadTask>.hasActiveCopy(title: String, source: String, episode: String, hash: String) =
+    any { it.status != VideoDownloadStatus.FAILED && (it.directUrlHash == hash ||
+        (it.titleId == title && it.sourceId == source && it.episodeId == episode)) }

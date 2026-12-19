@@ -64,6 +64,19 @@ internal fun videoEpisodeCheckpointKey(title: VideoTitle, source: VideoSource, e
 internal fun videoSourceKey(sourceId: String): String =
     sourceId.substringAfter("#source-", "").takeIf(String::isNotBlank) ?: sourceId
 
+/** A refresh may establish a first baseline, but must never silently switch an existing one. */
+internal fun VideoWatchItem.watchSource(sources: List<VideoSource>): VideoSource? {
+    val saved = trackedSourceId ?: return sources.firstOrNull()
+    // Older exports stored the complete source URL instead of the key with its label.
+    if ("#source-" in saved && videoPageRoute(saved) != null) {
+        if (videoPageRoute(saved) != videoPageRoute(title.detailUrl)) return null
+        return sources.singleOrNull { videoSourceKey(it.id) == videoSourceKey(saved) }
+    }
+    return sources.singleOrNull { it.watchSourceId() == saved }
+}
+
+internal fun VideoSource.watchSourceId(): String = "${videoSourceKey(id)}:${label.trim()}"
+
 private val regularEpisodeNumber = Regex("^(?:(?:第|EP(?:ISODE)?)[ ]*)?(\\d{1,4})(?:[ ]*(?:集|话|期|回))?$", RegexOption.IGNORE_CASE)
 
 /** Recaps, previews, dates and multi-episode labels do not count as released episodes. */

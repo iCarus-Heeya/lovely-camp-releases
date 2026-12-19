@@ -1,26 +1,26 @@
 package com.lovelyreader.ui.video.ranking
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.VerticalAlignTop
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -42,8 +42,9 @@ import android.os.Build
 import com.lovelyreader.ui.TheaterBackdrop
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
-import com.lovelyreader.ui.SoftPanel
-import com.lovelyreader.ui.theme.appColors
+import com.lovelyreader.ui.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.padding
 import com.lovelyreader.video.ranking.RankingCapabilities
 import com.lovelyreader.video.ranking.RankingError
 import com.lovelyreader.video.ranking.RankingFailureKind
@@ -294,6 +295,9 @@ fun RankingScreen(
     val fallbackListState = rememberLazyListState()
     val rankingListState = listState ?: fallbackListState
     val request = state.requestOrNull()
+    val waiting = state is RankingUiState.Loading
+    val postersReady = rememberPosterEntrance(waiting,
+        atStart=remember(rankingListState) { waiting && rankingListState.firstVisibleItemIndex==0 })
     val scope = rememberCoroutineScope()
     TheaterBackdrop(modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -301,49 +305,71 @@ fun RankingScreen(
                 scope.launch { rankingListState.scrollToItem(0) }
                 onRequest(it)
             }
-            LazyColumn(
-                state = rankingListState,
-                modifier = Modifier.weight(1f).fillMaxWidth().testTag("ranking-root"),
-                contentPadding = PaddingValues(start=16.dp, end=16.dp, bottom=30.dp),
-                verticalArrangement = Arrangement.spacedBy(9.dp)
-            ) {
-                if ((!state.capabilities.canLoadRanking || request == null) && state !is RankingUiState.Loading) {
-                    item {
-                        RankingCapabilitiesUnavailable(
-                            state = state,
-                            onRetry = onRefresh,
-                            onOpenSearch = onOpenSearch
-                        )
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = rankingListState,
+                    modifier = Modifier.fillMaxSize().testTag("ranking-root"),
+                    contentPadding = PaddingValues(start=16.dp, end=16.dp, bottom=30.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    val unavailable = !state.capabilities.canLoadRanking || request == null
+                    if (unavailable && state is RankingUiState.Empty) {
+                        item {
+                            RankingCapabilitiesUnavailable(
+                                state = state,
+                                onRetry = onRefresh,
+                                onOpenSearch = onOpenSearch
+                            )
+                        }
+                    }
+                    if (!postersReady && state is RankingSnapshotUiState) {
+                        item { RankingLoadingState(includeTabs=false) }
+                    } else when (state) {
+                        is RankingUiState.Loading -> item { RankingLoadingState(includeTabs=true) }
+                        is RankingUiState.Content -> items(state, onLoadNextPage, onSearch)
+                        is RankingUiState.Refreshing -> {
+                            item {
+                                RankingRefreshingBanner(
+                                    filterChanged = !state.snapshot.hasSameRankingContext(state.request)
+                                )
+                            }
+                            items(state, onLoadNextPage, onSearch)
+                        }
+                        is RankingUiState.Partial -> {
+                            item { RankingPartialBanner() }
+                            items(state, onLoadNextPage, onSearch)
+                        }
+                        is RankingUiState.Stale -> {
+                            item {
+                                RankingStaleBanner(
+                                    onRetry = onRefresh,
+                                    canRetry = state.canRetry
+                                )
+                            }
+                            items(state, onLoadNextPage, onSearch)
+                        }
+                        is RankingUiState.Empty -> if (!unavailable) {
+                            item { RankingEmptyState(state, request, onRefresh, onOpenSearch) }
+                        }
+                        is RankingUiState.Error -> item { RankingErrorState(state.error, state.canRetry, onRefresh, onBack, onOpenSearch) }
                     }
                 }
-                when (state) {
-                    is RankingUiState.Loading -> item { RankingLoadingState() }
-                    is RankingUiState.Content -> items(state, onLoadNextPage, onSearch)
-                    is RankingUiState.Refreshing -> {
-                        item {
-                            RankingRefreshingBanner(
-                                filterChanged = !state.snapshot.hasSameRankingContext(state.request)
-                            )
+                val toTop by remember(rankingListState) {
+                    derivedStateOf { rankingListState.firstVisibleItemIndex >= 5 && !rankingListState.lastScrolledForward }
+                }
+                val still = LocalStill.current
+                androidx.compose.animation.AnimatedVisibility(
+                    visible=toTop, modifier=Modifier.align(Alignment.BottomStart).padding(16.dp),
+                    enter=if(still) androidx.compose.animation.EnterTransition.None else androidx.compose.animation.fadeIn(),
+                    exit=if(still) androidx.compose.animation.ExitTransition.None else androidx.compose.animation.fadeOut()
+                ) {
+                    Box(Modifier.background(Cinema, androidx.compose.foundation.shape.CircleShape)) {
+                        Orb(Icons.Outlined.VerticalAlignTop,"回到榜首",Gold) {
+                            scope.launch {
+                                if(still) rankingListState.scrollToItem(0) else rankingListState.animateScrollToItem(0)
+                            }
                         }
-                        items(state, onLoadNextPage, onSearch)
                     }
-                    is RankingUiState.Partial -> {
-                        item { RankingPartialBanner() }
-                        items(state, onLoadNextPage, onSearch)
-                    }
-                    is RankingUiState.Stale -> {
-                        item {
-                            RankingStaleBanner(
-                                onRetry = onRefresh,
-                                canRetry = state.canRetry
-                            )
-                        }
-                        items(state, onLoadNextPage, onSearch)
-                    }
-                    is RankingUiState.Empty -> if (state.capabilities.canLoadRanking || state.request != null) {
-                        item { RankingEmptyState(state, request, onRefresh, onOpenSearch) }
-                    }
-                    is RankingUiState.Error -> item { RankingErrorState(state.error, state.canRetry, onRefresh, onBack, onOpenSearch) }
                 }
             }
         }
@@ -366,212 +392,61 @@ internal fun prioritizedRegionOptions(
 }
 
 @Composable
-private fun RankingLoadingState() {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-loading")
-            .semantics { liveRegion = LiveRegionMode.Polite }
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            CircularProgressIndicator(modifier = Modifier.size(24.dp), color = colors.roseBeige, strokeWidth = 2.dp)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("正在加载排行榜", color = colors.cocoa, style = MaterialTheme.typography.titleMedium)
-            }
-        }
-    }
-}
-
-@Composable
-private fun RankingCapabilitiesUnavailable(
-    state: RankingUiState,
-    onRetry: () -> Unit,
-    onOpenSearch: () -> Unit
+private fun RankingNotice(
+    tag: String, title:String, message:String, searchTag:String, onOpenSearch:()->Unit,
+    retryTag:String, retry:(()->Unit)?=null, back:(()->Unit)?=null
 ) {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-capabilities-unavailable")
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        innerPadding = 12.dp
-    ) {
-        Text("排行榜暂不可用", color = colors.cocoa, style = MaterialTheme.typography.titleMedium)
-        Text(
-            "暂时无法加载榜单，请稍后再试。",
-            color = colors.softGray,
-            style = MaterialTheme.typography.bodyMedium
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            if (state is RankingUiState.Empty && state.canRetry) {
-                Button(
-                    onClick = onRetry,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("ranking-capabilities-retry"),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.roseDust)
-                ) { Text("重试") }
-            }
-            OutlinedButton(
-                onClick = onOpenSearch,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("ranking-open-search-unavailable"),
-                border = BorderStroke(1.dp, colors.roseBeige)
-            ) { Text("去追剧搜索", color = colors.roseDust) }
+    Column(Modifier.fillMaxWidth().testTag(tag).semantics { liveRegion=LiveRegionMode.Polite }
+        .padding(vertical=12.dp).background(Cloud.copy(.056f),CardForm).padding(18.dp),
+        horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)) {
+        DiscoveryArt(true,animated=false)
+        Word(title,20,Cloud,lines=3,bold=true,center=true)
+        Word(message,14,Mist,lines=4,center=true)
+        if (retry!=null) Capsule("重新加载",Gold,Cinema,
+            modifier=Modifier.fillMaxWidth().testTag(retryTag),action=retry)
+        Capsule("去搜剧",Cloud.copy(.09f),Cloud,modifier=Modifier.fillMaxWidth().testTag(searchTag),action=onOpenSearch)
+        if (back!=null) TextButton(onClick=back,modifier=Modifier.testTag("ranking-error-back")) { Word("返回",15,Gold) }
+    }
+}
+
+@Composable
+private fun RankingCapabilitiesUnavailable(state: RankingUiState.Empty, onRetry:()->Unit, onOpenSearch:()->Unit) =
+    RankingNotice("ranking-capabilities-unavailable","排行榜暂不可用","可以先按片名搜索。",
+        "ranking-open-search-unavailable",onOpenSearch,"ranking-capabilities-retry",onRetry.takeIf { state.canRetry })
+
+@Composable
+private fun RankingBanner(tag:String, label:String, retry:(()->Unit)?=null) {
+    Row(Modifier.fillMaxWidth().testTag(tag).semantics { liveRegion=LiveRegionMode.Polite }
+        .background(Gold.copy(.09f),CardForm).padding(horizontal=14.dp,vertical=10.dp),
+        horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically) {
+        Word(label,14,Gold,Modifier.weight(1f),lines=4)
+        if(retry!=null) TextButton(modifier=Modifier.testTag("ranking-stale-retry"),onClick=retry) {
+            Word("重试",14,Gold,bold=true)
         }
     }
 }
 
 @Composable
-private fun RankingRefreshingBanner(
-    filterChanged: Boolean
-) {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-refreshing")
-            .semantics {
-                contentDescription = if (filterChanged) "正在应用排行榜筛选" else "正在刷新排行榜"
-                liveRegion = LiveRegionMode.Polite
-            },
-        innerPadding = 12.dp
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(20.dp),
-                color = colors.roseBeige,
-                strokeWidth = 2.dp
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    if (filterChanged) "正在应用筛选" else "正在刷新排行榜",
-                    color = colors.cocoa,
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    if (filterChanged) {
-                        "正在更新筛选结果"
-                    } else {
-                        "正在更新榜单"
-                    },
-                    color = colors.softGray,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-        }
-    }
-}
+private fun RankingRefreshingBanner(filterChanged:Boolean) =
+    RankingBanner("ranking-refreshing",if(filterChanged)"正在应用筛选，下方暂时保留原榜单" else "正在刷新排行榜…")
 
 @Composable
-private fun RankingPartialBanner() {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-partial")
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        innerPadding = 12.dp
-    ) {
-        Text("部分内容暂不可用", color = colors.cocoa, style = MaterialTheme.typography.titleMedium)
-        Text("部分内容暂时无法显示。", color = colors.softGray, style = MaterialTheme.typography.bodyMedium)
-    }
-}
+private fun RankingPartialBanner() = RankingBanner("ranking-partial","部分内容暂不可用，先看看已加载的作品")
 
 @Composable
-private fun RankingStaleBanner(onRetry: () -> Unit, canRetry: Boolean) {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-stale")
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        innerPadding = 12.dp
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("正在显示上次数据", color = colors.cocoa, style = MaterialTheme.typography.titleMedium)
-                Text("内容可能已变化，请重新更新。", color = colors.softGray, style = MaterialTheme.typography.bodyMedium)
-            }
-            if (canRetry) {
-                OutlinedButton(
-                    onClick = onRetry,
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("ranking-stale-retry"),
-                    border = BorderStroke(1.dp, colors.roseBeige),
-                    contentPadding = PaddingValues(horizontal = 12.dp)
-                ) { Text("重试", color = colors.roseDust) }
-            }
-        }
-    }
-}
+private fun RankingStaleBanner(onRetry:()->Unit,canRetry:Boolean) =
+    RankingBanner("ranking-stale","暂时无法更新，正在显示上次的榜单",onRetry.takeIf { canRetry })
 
 @Composable
-private fun RankingEmptyState(
-    state: RankingUiState.Empty,
-    request: RankingRequest?,
-    onRefresh: () -> Unit,
-    onOpenSearch: () -> Unit
-) {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-empty")
-            .semantics { liveRegion = LiveRegionMode.Polite }
-    ) {
-        Text(
-            if (request == null) "暂时没有榜单内容" else "暂无符合条件的内容",
-            color = colors.cocoa,
-            style = MaterialTheme.typography.titleMedium
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            if (state.canRetry) {
-                Button(
-                    onClick = onRefresh,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("ranking-empty-retry"),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.roseDust)
-                ) { Text("重新加载") }
-            }
-            OutlinedButton(
-                onClick = onOpenSearch,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("ranking-empty-search"),
-                border = BorderStroke(1.dp, colors.lineColor)
-            ) { Text("去追剧搜索", color = colors.roseDust) }
-        }
-    }
-}
+private fun RankingEmptyState(state:RankingUiState.Empty, request:RankingRequest?, onRefresh:()->Unit,onOpenSearch:()->Unit) =
+    RankingNotice("ranking-empty",if(request==null) "暂时没有榜单内容" else "暂无符合条件的作品",
+        "试试减少筛选条件，或直接搜剧名。","ranking-empty-search",onOpenSearch,"ranking-empty-retry",
+        onRefresh.takeIf { state.canRetry })
 
 @Composable
-private fun RankingErrorState(
-    error: RankingError,
-    canRetry: Boolean,
-    onRetry: () -> Unit,
-    onBack: () -> Unit,
-    onOpenSearch: () -> Unit
-) {
-    val colors = appColors()
-    SoftPanel(
-        modifier = Modifier
-            .testTag("ranking-error")
-            .semantics { liveRegion = LiveRegionMode.Polite }
-    ) {
-        Text("排行榜暂时无法读取", color = colors.cocoa, style = MaterialTheme.typography.titleMedium)
-        Text(rankingErrorCopy(error), color = colors.softGray, style = MaterialTheme.typography.bodyMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            if (canRetry) {
-                Button(
-                    onClick = onRetry,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("ranking-retry"),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.roseDust)
-                ) { Text("重试") }
-            }
-            OutlinedButton(
-                onClick = onBack,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("ranking-error-back"),
-                border = BorderStroke(1.dp, colors.lineColor)
-            ) { Text("返回追剧", color = colors.roseDust) }
-        }
-        TextButton(
-            onClick = onOpenSearch,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ranking-error-search")
-        ) { Text("去追剧搜索", color = colors.roseDust) }
-    }
-}
+private fun RankingErrorState(error:RankingError,canRetry:Boolean,onRetry:()->Unit,onBack:()->Unit,onOpenSearch:()->Unit) =
+    RankingNotice("ranking-error","排行榜暂时无法读取",rankingErrorCopy(error),"ranking-error-search",onOpenSearch,
+        "ranking-retry",onRetry.takeIf { canRetry },onBack)
 
 private fun androidx.compose.foundation.lazy.LazyListScope.items(
     state: RankingSnapshotUiState,
@@ -581,7 +456,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.items(
     item {
         RankingSnapshotMeta(state)
     }
-    items(state.items, key = { entry -> "${state.snapshot.snapshotId}:${entry.canonicalId}" }) { entry ->
+    items(state.items, key = { entry -> "${state.snapshot.snapshotId}:${entry.canonicalId}" },
+        contentType = { if (it.rank==1) "premiere" else "rank" }) { entry ->
         RankingCard(entry, onSearch)
     }
     item {
@@ -592,7 +468,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.items(
                     .fillMaxWidth()
                     .testTag("ranking-inline-error")
                     .semantics { liveRegion = LiveRegionMode.Polite },
-                color = appColors().roseDust,
+                color = Gold,
                 style = MaterialTheme.typography.bodyMedium
             )
         }
@@ -605,12 +481,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.items(
                     .heightIn(min = 48.dp)
                     .testTag("ranking-pagination")
                     .semantics { liveRegion = LiveRegionMode.Polite },
-                colors = ButtonDefaults.buttonColors(containerColor = appColors().roseDust),
+                colors = ButtonDefaults.buttonColors(containerColor = Gold,contentColor=Cinema,
+                    disabledContainerColor=Cloud.copy(.12f),disabledContentColor=Mist),
                 contentPadding = PaddingValues(vertical = 12.dp)
             ) {
                 if (state.isLoadingNextPage) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = androidx.compose.ui.graphics.Color.White, strokeWidth = 2.dp)
+                        if(!LocalStill.current) CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Gold, strokeWidth = 2.dp)
                         Text("正在加载更多")
                     }
                 } else {

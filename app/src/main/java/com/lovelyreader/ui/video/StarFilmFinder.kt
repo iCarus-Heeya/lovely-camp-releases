@@ -28,7 +28,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.*
-import androidx.compose.ui.res.painterResource
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -50,11 +51,25 @@ import org.json.JSONObject
 import java.time.LocalDate
 import kotlin.random.Random
 
-private data class Pick(val id:String,val title:String,val poster:String,val info:String)
+internal data class Pick(val id:String,val title:String,val poster:String,val info:String)
 
-/** Cards come exclusively from the real catalogue, joined to poster filenames by identity at build time. */
-private suspend fun filmPicks(context:android.content.Context):List<Pick> = withContext(Dispatchers.IO) {
-    val seed=LocalDate.now().toEpochDay()
+private data class DailyPicks(val day: Long, val items: List<Pick>)
+@Volatile private var dailyPicks: DailyPicks? = null
+private val catalogueLock = Mutex()
+internal fun cachedPicks(): List<Pick>? =
+    dailyPicks?.takeIf { it.day == LocalDate.now().toEpochDay() }?.items
+
+/** Preserve real catalogue identity across navigation. Refresh the shuffle on the next local day. */
+internal suspend fun filmPicks(context: android.content.Context): List<Pick> = withContext(Dispatchers.IO) {
+    catalogueLock.withLock {
+        val seed = LocalDate.now().toEpochDay()
+        dailyPicks?.takeIf { it.day == seed }?.items ?: readPicks(context, seed).also {
+            if (it.isNotEmpty()) dailyPicks = DailyPicks(seed, it)
+        }
+    }
+}
+
+private fun readPicks(context: android.content.Context, seed: Long): List<Pick> =
     runCatching {
         context.assets.open("ranking/showcase.ndjson").bufferedReader().useLines { lines ->
             lines.mapNotNull { line ->
@@ -75,7 +90,6 @@ private suspend fun filmPicks(context:android.content.Context):List<Pick> = with
             }.distinctBy { it.title }.toList().shuffled(Random(seed)).take(9)
         }
     }.getOrDefault(emptyList())
-}
 
 @Composable
 internal fun StarFilmFinder(
@@ -108,7 +122,7 @@ internal fun StarFilmFinder(
         }
     }
     val context=LocalContext.current.applicationContext
-    var films by remember(context) { mutableStateOf<List<Pick>?>(null) }
+    var films by remember(context) { mutableStateOf(cachedPicks()) }
     LaunchedEffect(submitted) { if(!submitted && films==null) films=filmPicks(context) }
     TheaterBackdrop(modifier) {
         Column(Modifier.fillMaxSize()) {
@@ -136,7 +150,7 @@ internal fun StarFilmFinder(
                         val selection=films
                         when {
                             selection==null -> Box(Modifier.fillMaxWidth().height(268.dp),contentAlignment=Alignment.Center) {
-                                CircularProgressIndicator(color=Gold,strokeWidth=2.dp)
+                                DiscoveryArt(true)
                             }
                             selection.isEmpty() -> ExploreNotice("浏览电影和剧集","从评分榜选一部喜欢的作品","打开榜单",
                                 true,icon=Icons.Outlined.Theaters,click=onOpenRankings)
@@ -151,7 +165,7 @@ internal fun StarFilmFinder(
                     }
                     if(recent!=null) item {
                         Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp).clip(CardForm)
-                            .background(Cloud.copy(.065f)).clickable{onResumeRecent(recent)}.padding(12.dp),
+                            .background(Cloud.copy(.065f)).campClick{onResumeRecent(recent)}.padding(12.dp),
                             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
                             DramaPoster(recent.posterUrl,recent.titleName,Modifier.size(42.dp,58.dp).clip(RoundedCornerShape(6.dp)))
                             Column(Modifier.weight(1f)) {
@@ -164,16 +178,16 @@ internal fun StarFilmFinder(
                 } else {
                     item {
                         Row(Modifier.padding(horizontal=18.dp).fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-                            Word(if(search.results.isNotEmpty()) "找到 ${search.results.size} 部" else "搜索结果",18,
+                            Word(if(search.results.isNotEmpty()) "找到 ${search.results.size} 部" else if(search.error!=null) "《$query》" else "搜索结果",18,
                                 Cloud,Modifier.weight(1f),bold=true)
                             TextButton(onClick=onOpenRankings){Word("排行榜  ›",14,Gold)}
                         }
                     }
                     if(search.isLoading || search.results.isEmpty()) item {
                         when {
-                            search.isLoading -> ExploreNotice("正在找《$query》",search.message,dark=true,busy=true,icon=Icons.Outlined.Movie)
-                            search.canRetry || search.error!=null -> ExploreNotice("搜索未完成",search.message,"重新搜索",true,
-                                icon=Icons.Outlined.CloudOff,click=onRetrySearch)
+                            search.isLoading -> ExploreNotice("正在找《$query》",if (search.message.contains("连接")) "正在连接片源…" else "",dark=true,busy=true,icon=Icons.Outlined.Movie)
+                            search.canRetry || search.error!=null -> SearchRecovery(search,onRetrySearch,onShowDiagnostics,
+                                onOpenDownloads,clear)
                             else -> ExploreNotice("没找到《$query》","试试更短的剧名，或从片单里挑一部。","回到片单",true,
                                 icon=Icons.Outlined.SearchOff,click=clear)
                         }
@@ -187,8 +201,57 @@ internal fun StarFilmFinder(
     }
 }
 
+/** The source picker only exists after opening a title, never on a failed search. */
+internal fun finderFailureReason(state:DramaSearchUiState):String = when(state.error) {
+    DramaRequestError.TargetTls -> "无法和片源建立安全连接。可以稍后重试，或先看已下载的剧集。"
+    DramaRequestError.Network -> "暂时连不上片源。检查网络后，可以用原来的剧名重试。"
+    else -> state.message.ifBlank { "片源暂时无法读取，请稍后重试。" }
+}
+
+@Composable
+private fun SearchRecovery(state:DramaSearchUiState,retry:()->Unit,diagnostics:()->Unit,
+                           downloads:()->Unit,showFilms:()->Unit) {
+    val large=LocalDensity.current.fontScale>1.25f || LocalConfiguration.current.screenWidthDp<340
+    Column(Modifier.fillMaxWidth().campScene(state.error ?: "error").padding(horizontal=16.dp,vertical=6.dp),
+        verticalArrangement=Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().clip(CardForm)
+            .background(Brush.linearGradient(listOf(Color(0xFF392C34),Wine)))
+            .border(.8.dp,Gold.copy(.19f),CardForm).padding(16.dp),
+            verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Outlined.CloudOff,null,Modifier.size(36.dp).background(Gold.copy(.12f),CircleShape)
+                    .padding(7.dp),Gold)
+                Word("搜索未完成",20,Cloud,Modifier.weight(1f).semantics {liveRegion=LiveRegionMode.Polite},bold=true)
+            }
+            Word(finderFailureReason(state),15,Cloud.copy(.85f),lines=6)
+            if (large) {
+                Capsule("重新搜索",Gold,Cinema,Icons.Outlined.Refresh,Modifier.fillMaxWidth(),retry)
+                Capsule("片源诊断",Cloud.copy(.08f),Cloud,modifier=Modifier.fillMaxWidth(),action=diagnostics)
+            } else Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(9.dp)) {
+                Capsule("重新搜索",Gold,Cinema,Icons.Outlined.Refresh,Modifier.weight(1.12f),retry)
+                Capsule("片源诊断",Cloud.copy(.08f),Cloud,modifier=Modifier.weight(1f),action=diagnostics)
+            }
+        }
+        Row(Modifier.fillMaxWidth().heightIn(min=58.dp).clip(CardForm).campClick(action=downloads)
+            .padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically) {
+            Icon(Icons.Outlined.FileDownload,null,tint=Gold)
+            Word("查看下载列表",16,Cloud,Modifier.weight(1f).padding(start=12.dp))
+            Icon(Icons.Outlined.ChevronRight,null,tint=Mist)
+        }
+        HorizontalDivider(color=Cloud.copy(.1f))
+        Row(Modifier.fillMaxWidth().heightIn(min=58.dp).clip(CardForm).campClick(action=showFilms)
+            .padding(horizontal=10.dp),verticalAlignment=Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Theaters,null,tint=Gold)
+            Word("回到今日片单",16,Cloud,Modifier.weight(1f).padding(start=12.dp))
+            Icon(Icons.Outlined.ChevronRight,null,tint=Mist)
+        }
+    }
+}
+
 @Composable
 private fun FilmStage(films:List<Pick>,submit:(String)->Unit) {
+    val still = LocalStill.current
     val pager=rememberPagerState(initialPage=films.size/2) {films.size}
     val selected=films[pager.currentPage]
     val scope=rememberCoroutineScope()
@@ -209,10 +272,10 @@ private fun FilmStage(films:List<Pick>,submit:(String)->Unit) {
                 Offset(size.width*.04f,size.height*.91f),Size(size.width*.92f,size.height*.08f))
         }
         HorizontalPager(state=pager,contentPadding=PaddingValues(horizontal=(maxWidth-w)/2),
-            modifier=Modifier.fillMaxWidth().height(h+32.dp),pageSpacing=(-12).dp,key={films[it].id}) { i ->
+            modifier=Modifier.fillMaxWidth().height(h+32.dp),pageSpacing=if(still) 10.dp else (-12).dp,key={films[it].id}) { i ->
             val film=films[i]
             Box(Modifier.fillMaxWidth().height(h).zIndex(if(i==pager.currentPage)1f else 0f).graphicsLayer {
-                val delta=((i-pager.currentPage)-pager.currentPageOffsetFraction).coerceIn(-1f,1f)
+                val delta=if (still) 0f else ((i-pager.currentPage)-pager.currentPageOffsetFraction).coerceIn(-1f,1f)
                 val amount=abs(delta)
                 rotationZ=delta*8
                 rotationY=delta*-18
@@ -222,18 +285,15 @@ private fun FilmStage(films:List<Pick>,submit:(String)->Unit) {
                 translationY=amount*size.height*.04f
                 alpha=1f-.52f*amount
             }.shadow(12.dp,CardForm).clip(CardForm).background(Wine).border(.9.dp,Gold.copy(.46f),CardForm)
-                .clickable(onClickLabel=if(i==pager.currentPage)"搜这部" else "选中${film.title}") {
-                    if(i==pager.currentPage) submit(film.title) else scope.launch{pager.animateScrollToPage(i)}
+                .campClick(label=if(i==pager.currentPage)"搜这部" else "选中${film.title}") {
+                    if(i==pager.currentPage) submit(film.title) else scope.launch{pager.goTo(i,still)}
                 }) { RankingPoster(film.poster,film.title,Modifier.fillMaxSize(),ContentScale.Crop) }
         }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal=20.dp),horizontalAlignment=Alignment.CenterHorizontally,
         verticalArrangement=Arrangement.spacedBy(7.dp)){
-        Row(horizontalArrangement=Arrangement.spacedBy(5.dp),modifier=Modifier.padding(vertical=6.dp)){
-            films.indices.forEach { i-> Box(Modifier.size(if(i==pager.currentPage)17.dp else 4.dp,4.dp)
-                .background(if(i==pager.currentPage)Gold else Cloud.copy(.29f),CircleShape)) }
-        }
-        Word(selected.title,22,Cloud,lines=2,bold=true,center=true)
+        PageBeads(pager,Gold,Cloud.copy(.29f),Modifier.padding(vertical=1.dp))
+        Word(selected.title,22,Cloud,Modifier.campScene(selected.id,animateInitial=false),lines=2,bold=true,center=true)
         if(selected.info.isNotBlank())Word(selected.info,13,Mist,lines=2,center=true)
         Capsule("搜这部",Gold,Cinema,Icons.Outlined.Search,Modifier.padding(top=5.dp,bottom=11.dp).width(136.dp)){
             submit(selected.title)
@@ -244,14 +304,14 @@ private fun FilmStage(films:List<Pick>,submit:(String)->Unit) {
 @Composable
 private fun FilmResult(title:VideoTitle,open:()->Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp).clip(CardForm)
-        .background(Cloud.copy(.05f)).clickable(onClickLabel="查看选集",onClick=open).padding(12.dp),
+        .background(Cloud.copy(.05f)).campClick("查看选集",action=open).padding(12.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(13.dp)){
-        DramaPoster(title.posterUrl,title.name,Modifier.size(82.dp,116.dp).clip(RoundedCornerShape(10.dp)))
+        DramaPoster(title.posterUrl,title.name,Modifier.size(82.dp,116.dp).artOrigin(title.id).clip(RoundedCornerShape(10.dp)))
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
             Word(title.name,18,Cloud,lines=2,bold=true)
             listOfNotNull(title.releaseInfo,title.categoryInfo).filter { it.isNotBlank() }.joinToString(" · ")
                 .takeIf {it.isNotBlank()}?.let { Word(it,13,Mist,lines=2) }
-            (title.castInfo?.takeIf{it.isNotBlank()} ?: title.summary)?.let { Word(it,13,Mist,lines=2) }
+            (title.castInfo?.takeIf{it.isNotBlank()}?.let(::filmCredits) ?: title.summary)?.let { Word(it,13,Mist,lines=2) }
             Word(title.updateInfo?.takeIf { it.isNotBlank() } ?: "查看选集",13,Gold,lines=2)
         }
         Icon(Icons.Outlined.ChevronRight,"选集",Modifier.size(17.dp),tint=Gold)
@@ -269,13 +329,13 @@ private fun SoloResult(title:VideoTitle,open:()->Unit) {
         }
         Column(Modifier.fillMaxWidth().padding(18.dp),horizontalAlignment=Alignment.CenterHorizontally,
             verticalArrangement=Arrangement.spacedBy(8.dp)){
-            DramaPoster(title.posterUrl,title.name,Modifier.size(126.dp,178.dp)
+            DramaPoster(title.posterUrl,title.name,Modifier.size(126.dp,178.dp).artOrigin(title.id)
                 .shadow(10.dp,RoundedCornerShape(13.dp)).clip(RoundedCornerShape(13.dp))
-                .clickable(onClickLabel="查看选集",onClick=open))
-            Word(title.name,22,Cloud,Modifier.clickable(onClick=open),lines=3,bold=true,center=true)
+                .campClick("查看选集",action=open))
+            Word(title.name,22,Cloud,Modifier.campClick(action=open),lines=3,bold=true,center=true)
             val info=listOfNotNull(title.releaseInfo,title.categoryInfo,title.updateInfo).filter(String::isNotBlank)
             if(info.isNotEmpty())Word(info.joinToString(" · "),14,Gold,lines=3,center=true)
-            title.castInfo?.takeIf(String::isNotBlank)?.let {Word(it,13,Mist,lines=2,center=true)}
+            title.castInfo?.takeIf(String::isNotBlank)?.let {Word(filmCredits(it),13,Mist,lines=2,center=true)}
             Capsule("查看选集",Gold,Cinema,Icons.Outlined.PlayArrow,Modifier.padding(top=6.dp).fillMaxWidth(),open)
         }
     }

@@ -3,6 +3,11 @@ package com.lovelyreader.ui.video
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lovelyreader.video.DownloadResult
+import com.lovelyreader.video.hasActiveCopy
+import com.lovelyreader.video.videoDownloadHash
+import com.lovelyreader.video.VideoDownloadStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.lovelyreader.video.VideoDownloadTask
 import com.lovelyreader.video.VideoLibraryRepository
 import com.lovelyreader.video.VideoRootResolution
@@ -23,7 +28,8 @@ import com.lovelyreader.video.VideoLibraryTransfer
 import com.lovelyreader.video.latestNumberedVideoEpisode
 import com.lovelyreader.video.videoEpisodeCheckpointKey
 import com.lovelyreader.video.videoPageRoute
-import com.lovelyreader.video.videoSourceKey
+import com.lovelyreader.video.watchSource
+import com.lovelyreader.video.watchSourceId
 import com.lovelyreader.video.videoWatchTitleKey
 import com.lovelyreader.video.isTransientVideoNetworkFailure
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +78,8 @@ interface DramaLibrary {
     fun orderSources(titleId: String, sources: List<VideoSource>): List<VideoSource>
     fun enqueueDownload(titleId: String, sourceId: String, episodeId: String, directUrl: String): VideoDownloadTask
     fun downloadQueue(): List<VideoDownloadTask>
+    fun registerDownload(task: VideoDownloadTask, replaceHash: String?)
+    fun applyDownloadStates(updated: List<VideoDownloadTask>)
 }
 
 /** Like runCatching, but never converts coroutine cancellation into a user-facing error. */
@@ -157,6 +165,8 @@ class VideoLibraryDramaStore(
     ): VideoDownloadTask = repository.enqueueDownload(titleId, sourceId, episodeId, directUrl)
 
     override fun downloadQueue(): List<VideoDownloadTask> = repository.downloadQueue()
+    override fun registerDownload(task: VideoDownloadTask, replaceHash: String?) = repository.registerDownload(task, replaceHash)
+    override fun applyDownloadStates(updated: List<VideoDownloadTask>) = repository.applyDownloadStates(updated)
 }
 
 data class DramaRootUiState(
@@ -190,7 +200,8 @@ data class DramaPlaybackUiState(
     val isLoading: Boolean = false,
     val message: String = "",
     val initialPositionMs: Long = 0L,
-    val playbackToken: Int = 0
+    val playbackToken: Int = 0,
+    val restoringEpisode: String? = null
 )
 
 /**
@@ -203,7 +214,8 @@ class DramaViewModel(
     private val library: DramaLibrary,
     private val downloadEnqueuer: DramaDownloadEnqueuer?,
     private val coroutineScope: CoroutineScope? = null,
-    private val searchTimeoutMillis: Long = DRAMA_SEARCH_TIMEOUT_MILLIS
+    private val searchTimeoutMillis: Long = DRAMA_SEARCH_TIMEOUT_MILLIS,
+    private val inspectDownloads: (suspend (List<VideoDownloadTask>) -> List<VideoDownloadTask>)? = null
 ) : ViewModel() {
     private val _rootStatus = MutableStateFlow(DramaRootUiState())
     val rootStatus: StateFlow<DramaRootUiState> = _rootStatus.asStateFlow()
@@ -266,6 +278,7 @@ class DramaViewModel(
     private var pendingPlaybackEpisode: VideoEpisode? = null
     private val unavailablePlaybackSources = linkedSetOf<String>()
     private var lastOpenedTitle: VideoTitle? = null
+    internal val openingTitle: VideoTitle? get() = lastOpenedTitle
     private val scope: CoroutineScope
         get() = coroutineScope ?: viewModelScope
 
@@ -438,11 +451,15 @@ class DramaViewModel(
         }
         _selectedTitle.value = DramaDetailUiState(isLoading = true, message = "正在加载播放源…")
         val watched = isWatchedTitle(title)
+        val lastSource = _recentViewingHistory.value.firstOrNull {
+            com.lovelyreader.video.videoTitleKey(it.titleId,it.titleName,it.titleDetailUrl)==videoWatchTitleKey(title)
+        }?.sourceId
+        val saved = watched || lastSource!=null
         scope.launch {
             val result = runCatchingCancellable {
-                val url = if (watched) rebindSavedTitleUrl(root, title.detailUrl) else title.detailUrl
+                val url = if (saved) rebindSavedTitleUrl(root, title.detailUrl) else title.detailUrl
                 adapter.loadDetail(root, url)?.takeIf {
-                    !watched || it.title.name.trim().equals(title.name.trim(), ignoreCase = true)
+                    !saved || it.title.name.trim().equals(title.name.trim(), ignoreCase = true)
                 }
             }
             if (request != detailRequest) return@launch
@@ -469,6 +486,7 @@ class DramaViewModel(
                 _watchlist.value = library.watchlist()
             }
             val selected = orderedSources.firstOrNull { it.id == library.selectedSourceId(mergedTitle.id) }
+                ?: lastSource?.let { last -> orderedSources.firstOrNull { matchesSavedSource(it.id,last) } }
                 ?: orderedSources.firstOrNull()
             if (selected == null) {
                 _selectedTitle.value = DramaDetailUiState(detail = orderedDetail, message = "这部剧暂未提供可用播放源")
@@ -872,11 +890,9 @@ class DramaViewModel(
     ): Pair<String, Int>? {
         val detail = adapter.loadDetail(root, rebindSavedTitleUrl(root, item.title.detailUrl)) ?: return null
         if (!detail.title.name.trim().equals(item.title.name.trim(), ignoreCase = true)) return null
-        fun sourceKey(source: VideoSource) = "${videoSourceKey(source.id)}:${source.label.trim()}"
-        val source = detail.sources.firstOrNull { sourceKey(it) == item.trackedSourceId } ?: detail.sources.firstOrNull()
-            ?: return null
+        val source = item.watchSource(detail.sources) ?: return null
         val episode = latestNumberedVideoEpisode(adapter.loadEpisodes(root, source)) ?: return null
-        return sourceKey(source) to episode
+        return (item.trackedSourceId ?: source.watchSourceId()) to episode
     }
 
     /** Re-enters the normal title/source/episode pipeline without exposing a stored raw media URL. */
@@ -901,7 +917,9 @@ class DramaViewModel(
         val adapter = siteAdapter
         if (root == null && rootStatus.value.isRefreshing) {
             pendingResumeViewing = recent
-            _playback.value = DramaPlaybackUiState(isLoading = true, message = "正在连接片源后继续观看…")
+            _playback.value = DramaPlaybackUiState(
+                titleName = recent.titleName, posterUrl = recent.posterUrl,
+                restoringEpisode = recent.episodeLabel, isLoading = true, message = "正在连接片源后继续观看…")
             return
         }
         if (root == null || adapter == null || recent.titleDetailUrl.isBlank()) {
@@ -910,7 +928,9 @@ class DramaViewModel(
         }
         pendingResumeViewing = null
         val request = ++detailRequest
-        _playback.value = DramaPlaybackUiState(isLoading = true, message = "正在恢复上次观看…")
+        _playback.value = DramaPlaybackUiState(
+                titleName = recent.titleName, posterUrl = recent.posterUrl,
+                restoringEpisode = recent.episodeLabel, isLoading = true, message = "正在恢复上次观看…")
         scope.launch {
             val detailResult = runCatchingCancellable {
                 adapter.loadDetail(root, rebindSavedTitleUrl(root, recent.titleDetailUrl))
@@ -989,40 +1009,113 @@ class DramaViewModel(
         ?.takeIf { it.isAbsolute && it.host != null }
         ?.let { uri -> uri.rawPath.orEmpty() + "?" + uri.rawQuery.orEmpty() }
 
-    fun enqueueSelectedEpisodes() {
-        val root = rootStatus.value.root
-        val adapter = siteAdapter
-        val detail = selectedTitle.value.detail
-        val source = selectedSource.value
-        val enqueuer = downloadEnqueuer
-        if (root == null || adapter == null || detail == null || source == null || enqueuer == null) {
-            _selectedTitle.value = _selectedTitle.value.copy(message = "下载服务暂未就绪")
-            return
-        }
-        val requested = _sourceEpisodes.value.filter { it.id in _selectedEpisodeIds.value }
-        if (requested.isEmpty()) {
-            _selectedTitle.value = _selectedTitle.value.copy(message = "请先选择至少一集")
-            return
-        }
-        scope.launch {
-            var queued = 0
-            requested.forEach { episode ->
-                val media = runCatching { adapter.loadMedia(root, episode) }.getOrNull()
-                val directUrl = media?.directMp4Url
-                if (directUrl != null && adapter.isDirectMp4(directUrl) && enqueuer.enqueue(directUrl) is DownloadResult.Accepted) {
-                    library.enqueueDownload(detail.title.id, source.id, episode.id, directUrl)
-                    queued++
-                }
-            }
-            refreshDownloads()
-            _selectedTitle.value = _selectedTitle.value.copy(
-                message = if (queued == 0) noPublicVideoDownloadMessage() else "已将 $queued 集加入下载列表"
-            )
-        }
+    private val queueLock = Mutex()
+    private val _queueMessage = MutableStateFlow("")
+    val queueMessage = _queueMessage.asStateFlow()
+    private val _submitting = MutableStateFlow(false)
+    val submitting = _submitting.asStateFlow()
+
+    private suspend fun reconcile() {
+        val saved = library.downloadQueue()
+        val rows = inspectDownloads?.invoke(saved) ?: saved
+        library.applyDownloadStates(rows)
+        _downloadTasks.value = rows
     }
 
     fun refreshDownloads() {
-        _downloadTasks.value = runCatching { library.downloadQueue() }.getOrDefault(emptyList())
+        if (queueLock.isLocked) return
+        scope.launch {
+            queueLock.withLock {
+                runCatchingCancellable { reconcile() }.onFailure {
+                    _queueMessage.value = "暂时无法读取系统下载，请稍后刷新"
+                }.onSuccess {
+                    if (_queueMessage.value.startsWith("暂时无法读取")) _queueMessage.value = ""
+                }
+            }
+        }
+    }
+
+    private suspend fun submit(title: VideoTitle, source: VideoSource, ep: VideoEpisode,
+                               root: VideoSiteRoot, retry: String? = null): Boolean {
+        val adapter = siteAdapter ?: return false
+        val media = adapter.loadMedia(root,ep) ?: return false
+        if (media.isEncrypted || media.playbackMode != com.lovelyreader.video.VideoPlaybackMode.DIRECT_MEDIA) return false
+        val url = media.directMp4Url?.takeIf(adapter::isDirectMp4) ?: return false
+        val hash = videoDownloadHash(url)
+        val queue = library.downloadQueue()
+        if (queue.hasActiveCopy(title.id,source.id,ep.id,hash)) return false
+        val old = retry ?: queue.find { it.titleId == title.id && it.sourceId == source.id && it.episodeId == ep.id }?.directUrlHash
+        val result = withContext(Dispatchers.IO) { downloadEnqueuer?.enqueue(url) } as? DownloadResult.Accepted ?: return false
+        val task = VideoDownloadTask("video-$hash",title.id,source.id,ep.id,hash,result.systemId,
+            titleName=title.name,episodeLabel=ep.label)
+        library.registerDownload(task,old)
+        _downloadTasks.value = library.downloadQueue()
+        return true
+    }
+
+    fun enqueueSelectedEpisodes() {
+        if (_submitting.value) return
+        val root = rootStatus.value.root ?: return
+        val detail = selectedTitle.value.detail ?: return
+        val source = selectedSource.value ?: return
+        val requested = _sourceEpisodes.value.filter { it.id in _selectedEpisodeIds.value }
+        if (requested.isEmpty()) return
+        val owner = detailRequest
+        _submitting.value = true
+        scope.launch {
+            try {
+                val message = runCatchingCancellable {
+                    queueLock.withLock {
+                        reconcile()
+                        var queued = 0
+                        var existing = 0
+                        requested.forEach { episode ->
+                            if (library.downloadQueue().hasActiveCopy(detail.title.id,source.id,episode.id,"")) existing++
+                            else if (runCatchingCancellable { submit(detail.title,source,episode,root) }.getOrDefault(false)) queued++
+                        }
+                        when {
+                            queued > 0 -> "已提交 $queued 集" + if (queued < requested.size) "，其余未重复提交或无可用直链" else ""
+                            existing == requested.size -> "所选剧集已在下载列表"
+                            else -> noPublicVideoDownloadMessage()
+                        }
+                    }
+                }.getOrElse { "无法连接系统下载，请稍后重试" }
+                _queueMessage.value = message
+                if (owner == detailRequest && selectedSource.value?.id == source.id)
+                    _selectedTitle.value = _selectedTitle.value.copy(message=message)
+            } finally { _submitting.value = false }
+        }
+    }
+
+    fun retryDownload(task: VideoDownloadTask) {
+        if (_submitting.value || task.status != VideoDownloadStatus.FAILED) return
+        val root = rootStatus.value.root
+        val adapter = siteAdapter
+        if (root == null || adapter == null) {
+            _queueMessage.value = "正在检查片源，稍后请再试"
+            refreshRoot()
+            return
+        }
+        _submitting.value = true
+        _queueMessage.value = "正在重新获取下载地址…"
+        scope.launch {
+            try {
+                val success = runCatchingCancellable {
+                    queueLock.withLock {
+                        reconcile()
+                        if (library.downloadQueue().none { it == task }) return@withLock false
+                        if (videoPageRoute(task.titleId) == null) return@withLock false
+                        val detail = adapter.loadDetail(root,rebindSavedTitleUrl(root,task.titleId)) ?: return@withLock false
+                        val source = detail.sources.firstOrNull { matchesSavedSource(it.id,task.sourceId) } ?: return@withLock false
+                        val recent = VideoRecentViewing(task.titleId,task.titleName,task.sourceId,task.episodeId,
+                            0,0,task.titleId,task.episodeLabel)
+                        val episode = findSavedEpisode(adapter.loadEpisodes(root,source),recent) ?: return@withLock false
+                        submit(detail.title,source,episode,root,task.directUrlHash)
+                    }
+                }.getOrDefault(false)
+                _queueMessage.value = if (success) "已重新提交下载" else "未能重新下载，请返回剧集详情选择可下载的片源"
+            } finally { _submitting.value = false }
+        }
     }
 
     private fun VideoRootResolution.toUiState(): DramaRootUiState = when (status) {

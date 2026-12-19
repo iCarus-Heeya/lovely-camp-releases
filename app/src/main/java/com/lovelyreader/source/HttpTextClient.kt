@@ -60,6 +60,7 @@ class HttpTextClient(
         body = null,
         safety = safety,
         referer = referer,
+        requireSuccess = true,
         onProgress = onProgress
     )
 
@@ -84,6 +85,8 @@ class HttpTextClient(
         contentType: String? = null,
         safety: SourceSafety? = null,
         challengeDepth: Int = 0,
+        redirects: Int = 0,
+        requireSuccess: Boolean = false,
         referer: String? = null,
         onProgress: suspend (readBytes: Long, totalBytes: Long?) -> Unit = { _, _ -> }
     ): String = withContext(Dispatchers.IO) {
@@ -100,6 +103,7 @@ class HttpTextClient(
             }
             val responseCode = connection.responseCode
             if (responseCode in 300..399) {
+                require(redirects < 5) { "Too many redirects" }
                 val nextUrl = RedirectPolicy.follow(
                     currentUrl = url,
                     location = connection.getHeaderField("Location"),
@@ -114,12 +118,19 @@ class HttpTextClient(
                     contentType = null,
                     safety = safety,
                     challengeDepth = challengeDepth,
+                    redirects = redirects + 1,
+                    requireSuccess = requireSuccess,
                     referer = referer,
                     onProgress = onProgress
                 )
             }
+            if (requireSuccess && responseCode !in 200..299) throw java.io.IOException("HTTP $responseCode")
             val stream = if (responseCode >= 400) {
-                connection.errorStream ?: connection.inputStream
+                connection.errorStream ?: run {
+                    // Empty 403/429 bodies must not turn into a generic FileNotFoundException.
+                    responseInspector?.invoke(responseCode, "")
+                    connection.inputStream
+                }
             } else {
                 connection.inputStream
             }

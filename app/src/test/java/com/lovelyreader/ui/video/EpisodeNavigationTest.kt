@@ -6,6 +6,14 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class EpisodeNavigationTest {
+    @Test
+    fun standbyShowsTheSavedPositionWithoutClaimingPlaybackHasStarted() {
+        assertEquals("第01集  ·  上次看到 00:54", standbyEpisodeLabel("第01集", 54_390L))
+        assertEquals("上次看到 1:01:03", standbyEpisodeLabel(null, 3_663_000L))
+        assertEquals("第02集", standbyEpisodeLabel("第02集", 0L))
+        assertNull(standbyEpisodeLabel(" ", 1_500L))
+    }
+
     private val one = episode("main", 1)
     private val two = episode("main", 2)
     private val three = episode("main", 3)

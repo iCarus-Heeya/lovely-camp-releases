@@ -598,10 +598,10 @@ private class DownloadTransferMeter {
     }
 }
 
-private fun formatByteCount(bytes: Long): String {
+internal fun formatByteCount(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     if (bytes < 1024L * 1024L) return "${bytes / 1024L} KB"
     return "${bytes / (1024L * 1024L)} MB"
 }
 
-private fun formatSpeed(bytesPerSecond: Long): String = "${formatByteCount(bytesPerSecond)}/秒"
+internal fun formatSpeed(bytesPerSecond: Long): String = "${formatByteCount(bytesPerSecond)}/秒"

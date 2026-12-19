@@ -178,7 +178,8 @@ private fun WorkInfo.toTaskStatus(): BookDownloadTaskStatus {
         progress = BookDownloadStatus(
             state = downloadState,
             percent = progress.getInt(BookDownloadProgressKeys.PERCENT, 0),
-            message = progress.getString(BookDownloadProgressKeys.MESSAGE).orEmpty(),
+            message = progress.getString(BookDownloadProgressKeys.MESSAGE)
+                ?: outputData.getString(BookDownloadProgressKeys.MESSAGE).orEmpty(),
             downloadedChapters = progress.getInt(BookDownloadProgressKeys.DOWNLOADED_CHAPTERS, 0),
             totalChapters = progress.getInt(BookDownloadProgressKeys.TOTAL_CHAPTERS, 0),
             downloadedBytes = progress.getLong(BookDownloadProgressKeys.DOWNLOADED_BYTES, 0L),
@@ -198,7 +199,7 @@ internal class BookDownloadWorker(
     override suspend fun doWork(): Result {
         val input = BookDownloadWorkInput.fromData(inputData) ?: return Result.failure()
         val repository = LibraryRepository()
-        persistence.load()?.let(repository::restore)
+        persistence.loadBook(input.bookId)?.let(repository::restore)
         val book = repository.bookById(input.bookId) ?: Book(
             id = input.bookId,
             title = input.bookTitle,
@@ -227,7 +228,7 @@ internal class BookDownloadWorker(
             val shouldPublish = force ||
                 now - lastPublishedAt >= PROGRESS_PUBLISH_INTERVAL_MILLIS ||
                 report.percent != lastPublishedPercent ||
-                report.downloadedChapters >= report.totalChapters && report.totalChapters > 0
+                (report.totalChapters > 1 && report.downloadedChapters >= report.totalChapters)
             if (!shouldPublish) return
             lastPublishedAt = now
             lastPublishedPercent = report.percent

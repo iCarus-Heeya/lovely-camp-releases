@@ -34,6 +34,49 @@ class VideoLibraryRepositoryTest {
         assertEquals(12, restored.latestEpisodeNumber)
     }
 
+    private val series = VideoTitle("title", "追剧", "https://site.example/drama/42")
+    private val firstLine = VideoSource("title#source-stab81-0", series.id, "首线")
+    private val savedLine = VideoSource("title#source-stab82-1", series.id, "原线")
+    private val savedItem = VideoWatchItem(
+        videoWatchTitleKey(series), series, 1L,
+        latestEpisodeNumber = 16, seenThroughEpisode = 1,
+        trackedSourceId = "https://old.example/drama/42#source-stab82-1"
+    )
+
+    @Test
+    fun refreshBindsSavedLineEvenIfDomainOrOrderChanged() {
+        val sources = listOf(firstLine, savedLine)
+        assertEquals(savedLine, savedItem.watchSource(sources))
+        assertEquals(savedLine, savedItem.copy(trackedSourceId = "stab82-1:原线").watchSource(sources))
+        assertEquals(firstLine, savedItem.copy(trackedSourceId = null).watchSource(sources))
+        assertEquals("stab81-0:首线", firstLine.watchSourceId())
+    }
+
+    @Test
+    fun unknownAmbiguousAndRelabeledSourcesCannotResetWatchHistory() {
+        assertNull(savedItem.watchSource(listOf(firstLine)))
+        assertNull(savedItem.watchSource(listOf(savedLine, savedLine.copy(label = "另一个"))))
+        assertNull(savedItem.copy(trackedSourceId = "stab82-1:其他").watchSource(listOf(savedLine)))
+        assertNull(savedItem.copy(trackedSourceId = "https://site.example/drama/9#source-stab82-1")
+            .watchSource(listOf(savedLine)))
+    }
+
+    @Test
+    fun missingOrShorterLinePreservesUnacknowledgedEpisodesAfterReload() = runTest {
+        val persistence = InMemoryVideoLibraryPersistence()
+        val repository = VideoLibraryRepository(persistence, this)
+        repository.toggleWatchTitle(series, 1L)
+        val original = repository.watchlist().single()
+        repository.observeWatchItem(original, savedItem.trackedSourceId, 1, 2L)
+        repository.observeWatchItem(original, savedItem.trackedSourceId, 16, 3L)
+        repository.observeWatchItem(original, savedItem.trackedSourceId, 15, 4L)
+        repository.observeWatchItem(original, null, null, 5L)
+        advanceUntilIdle()
+        val actual = VideoLibraryRepository(persistence, this).watchlist().single()
+        assertEquals(savedItem.copy(lastCheckedAtMillis = 5L, status = VideoWatchStatus.Unavailable), actual)
+        assertTrue(actual.hasUpdate)
+    }
+
     @Test
     fun `episode checkpoints persist independently of the most recently viewed entry`() = runTest {
         val persistence = InMemoryVideoLibraryPersistence()

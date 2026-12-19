@@ -16,6 +16,25 @@ internal const val LOCAL_TXT = "camp-local-txt"
 
 const val defaultReaderFontSize = 20
 
+/** Validate immutable chapter input off the UI thread. Applying it to the live
+ * repository is still synchronous, so a reader never sees half a restore. */
+internal class CheckedLibrary(raw: LibrarySnapshot) {
+    val snapshot: LibrarySnapshot
+    init {
+        val books = raw.books.associateBy { it.id }
+        snapshot = raw.copy(
+            offlineChapters = raw.offlineChapters.filter { chapter ->
+                val book = books[chapter.bookId] ?: return@filter false
+                if (LOCAL_TXT in book.sourceIds) chapter.content.isNotBlank()
+                else SourceContentGuard.isReadableNovelText(chapter.content)
+            },
+            partialChapters = raw.partialChapters.filter {
+                it.bookId in books && SourceContentGuard.isReadableNovelText(it.content)
+            }
+        )
+    }
+}
+
 class LibraryRepository {
     private val books = linkedMapOf<String, Book>()
     private val progress = linkedMapOf<String, ReadingProgress>()
@@ -50,6 +69,7 @@ class LibraryRepository {
         progress.remove(bookId)
         bookmarks.removeAll { it.bookId == bookId }
         offlineChapters.remove(bookId)
+        partialChapters.remove(bookId)
     }
 
     fun updateProgress(
@@ -57,20 +77,22 @@ class LibraryRepository {
         chapterUrl: String,
         percent: Int,
         lastReadIndex: Int = 0,
-        lastReadOffset: Int = 0
+        lastReadOffset: Int = 0,
+        textOffset: Int? = null
     ) {
         progress[bookId] = ReadingProgress(
             bookId = bookId,
             chapterUrl = chapterUrl,
             percent = percent.coerceIn(0, 100),
             lastReadIndex = lastReadIndex.coerceAtLeast(0),
-            lastReadOffset = lastReadOffset.coerceAtLeast(0)
+            lastReadOffset = lastReadOffset.coerceAtLeast(0),
+            textOffset = textOffset?.coerceAtLeast(0)
         )
     }
 
     fun rebindChapter(id: String, url: String) {
         val p = progressFor(id)
-        updateProgress(id, url, p?.percent ?: 0, p?.lastReadIndex ?: 0, p?.lastReadOffset ?: 0)
+        updateProgress(id, url, p?.percent ?: 0, p?.lastReadIndex ?: 0, p?.lastReadOffset ?: 0, p?.textOffset)
     }
 
     fun progressFor(bookId: String): ReadingProgress? = progress[bookId]
@@ -188,7 +210,23 @@ class LibraryRepository {
         )
     }
 
-    fun restore(snapshot: LibrarySnapshot) {
+    internal fun acceptDownload(id: String, snapshot: LibrarySnapshot) {
+        if (id !in books) return
+        val incoming = snapshot.books.firstOrNull { it.id == id } ?: return
+        books[id] = incoming
+        snapshot.offlineChapters.firstOrNull { it.bookId == id }?.let { offlineChapters[id] = it }
+        snapshot.progress.firstOrNull { it.bookId == id }?.let {
+            progress[id] = progress[id]?.copy(chapterUrl = it.chapterUrl) ?: it
+        }
+        val partial = snapshot.partialChapters.filter { it.bookId == id }
+        if (partial.isNotEmpty()) partialChapters[id] = partial.toMutableList()
+        else if (id in offlineChapters) partialChapters.remove(id)
+    }
+
+    fun restore(snapshot: LibrarySnapshot) = restoreChecked(CheckedLibrary(snapshot))
+
+    internal fun restoreChecked(input: CheckedLibrary) {
+        val snapshot = input.snapshot
         books.clear()
         progress.clear()
         bookmarks.clear()
@@ -221,14 +259,9 @@ class LibraryRepository {
         }
         snapshot.offlineChapters
             .filter { it.bookId in restoredBookIds }
-            .filter { chapter ->
-                if (books[chapter.bookId]?.sourceIds?.contains(LOCAL_TXT) == true) chapter.content.isNotBlank()
-                else SourceContentGuard.isReadableNovelText(chapter.content)
-            }
             .forEach { offlineChapters[it.bookId] = it }
         snapshot.partialChapters
             .filter { it.bookId in restoredBookIds }
-            .filter { SourceContentGuard.isReadableNovelText(it.content) }
             .groupBy { it.bookId }
             .forEach { (bookId, chapters) ->
                 partialChapters[bookId] = chapters.toMutableList()

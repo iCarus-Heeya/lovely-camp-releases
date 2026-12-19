@@ -32,14 +32,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.viewModelScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -115,6 +117,7 @@ fun LovelyReaderApp(
     val appContext = context.applicationContext
     val isDebugBuild = appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
     val starPrefs = remember(appContext) { StarPreferences(appContext) }
+    LaunchedEffect(starPrefs) { warmCamp(appContext, starPrefs.scene) }
     val repository = remember { LibraryRepository() }
     val persistence = remember(appContext) { AndroidLibraryPersistence(appContext) }
     val sync = remember(appContext) { ReadingLogSync(appContext) }
@@ -130,11 +133,10 @@ fun LovelyReaderApp(
         )
     }
     val videoRepository = remember(appContext) {
-        VideoLibraryRepository(AndroidVideoPersistence(appContext), videoScope)
+        VideoLibraryRepository(AndroidVideoPersistence(appContext), viewModel.viewModelScope)
     }
-    val videoCoordinator = remember(appContext) {
-        VideoDownloadCoordinator(AndroidDownloadManagerGateway(appContext))
-    }
+    val videoGateway = remember(appContext) { AndroidDownloadManagerGateway(appContext) }
+    val videoCoordinator = remember(videoGateway) { VideoDownloadCoordinator(videoGateway) }
     val appUpdater = remember(appContext) { AndroidAppUpdater(appContext) }
     var updateMessage by rememberSaveable { mutableStateOf("") }
     var updateAvailable by remember { mutableStateOf<com.lovelyreader.update.UpdateManifest?>(null) }
@@ -150,7 +152,8 @@ fun LovelyReaderApp(
             },
             siteAdapter = DefaultVideoSiteAdapter(videoPageFetcher, videoPageFetcher::recordSearchDiagnostic),
             library = VideoLibraryDramaStore(videoRepository),
-            downloadEnqueuer = DramaDownloadEnqueuer(videoCoordinator::download)
+            downloadEnqueuer = DramaDownloadEnqueuer(videoCoordinator::download),
+            inspectDownloads = videoGateway::inspect
         )
     }
     // The bundled catalog is a signed-in-app snapshot generated from public
@@ -176,27 +179,38 @@ fun LovelyReaderApp(
                     } ?: error("无法写入备份文件")
                 }
             }.onSuccess { backupMessage = "备份已导出" }
-                .onFailure { backupMessage = "备份导出失败：${it.message.orEmpty()}" }
+                .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    backupMessage = "未能导出备份，请检查保存位置和剩余空间"
+                }
         }
     }
+    var pendingBackup by remember { mutableStateOf<LibraryBackupCodec.Contents?>(null) }
+    var backupPlan by remember { mutableStateOf<com.lovelyreader.data.BackupPlan?>(null) }
+    var backupBusy by remember { mutableStateOf<String?>(null) }
     val importBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         videoScope.launch {
-            runCatching {
-                val raw = withContext(Dispatchers.IO) {
-                    appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            backupBusy = "正在检查备份…"
+            try {
+                val local = viewModel.snapshotForBackup()
+                val (contents, plan) = withContext(Dispatchers.IO) {
+                    val raw = appContext.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                         ?: error("无法读取备份文件")
+                    val contents = LibraryBackupCodec.decodeContents(raw).getOrThrow()
+                    contents to com.lovelyreader.data.planBackup(local, contents.books)
                 }
-                LibraryBackupCodec.decodeContents(raw).getOrThrow()
-            }.onSuccess {
-                viewModel.restoreBackup(it.books)
-                it.drama?.let(dramaViewModel::restoreDramaBackup)
-                backupMessage = "备份已恢复"
-            }.onFailure { backupMessage = "备份恢复失败：${it.message.orEmpty()}" }
+                pendingBackup = contents
+                backupPlan = plan
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                backupMessage = backupReadFailure(e)
+            } finally { backupBusy = null }
         }
     }
+    val hubState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var tab by rememberSaveable { mutableStateOf(StarTab.Camp) }
     var dramaEntry by remember { mutableStateOf<DramaPage?>(null) }
     var requestedMark by remember { mutableStateOf<StarMark?>(null) }
@@ -274,9 +288,22 @@ fun LovelyReaderApp(
             }
         }
     }
+    val finderState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    LaunchedEffect(screen) {
+        if (screen == Screen.Shelf) finderState.removeState("finder")
+    }
+    val shelf by viewModel.shelfBooks.collectAsState()
+    val transfers by viewModel.downloadStatuses.collectAsState()
     val browseScreen: @Composable () -> Unit = {
         SearchScreen(
-            shelf = viewModel.shelfBooks.collectAsState().value,
+            sourceStatus = viewModel.sourceStatus.collectAsState().value,
+            retrySource = viewModel::retrySource,
+            retryPicks = viewModel::retryPicks,
+            catalog = viewModel.catalog.collectAsState().value,
+            shelf = shelf,
+            transfers = transfers,
+            activeTransfers = downloadingBookIds,
+            goToShelf = { tab = StarTab.Shelf; viewModel.openShelf() },
             onBook = { readBook(it, null) },
             onClearHistory = viewModel::clearBookSearchHistory,
             inFront = screen == Screen.Search,
@@ -302,7 +329,7 @@ fun LovelyReaderApp(
             onSearchModeChanged = { category -> viewModel.refreshRandomBrowse(category) },
             onCancelDiscoveryLoads = { viewModel.cancelDiscoveryLoads() },
             onOpenResult = { result -> viewModel.navigateToDetail(result) },
-            onAddResultToShelf = { result -> viewModel.startDownloadToShelf(result) },
+            onAddResultToShelf = { result -> viewModel.startDownloadToShelf(result, keepBrowsing = true) },
             experienceSwitch = {},
             bottomBar = {}
         )
@@ -312,9 +339,42 @@ fun LovelyReaderApp(
         splashBitmap = splashBitmap,
         onSplashReady = onSplashReady
     ) {
+        if (!LocalPreparingCamp.current) {
+            LaunchedEffect(starPrefs) { warmDiscovery(appContext, starPrefs.scene) }
+        }
         LovelyReaderTheme(theme = appTheme) {
-        CompositionLocalProvider(LocalStars provides starPrefs) {
-        updateAvailable?.takeIf { showUpdatePrompt }?.let { manifest ->
+        CampMotion(starPrefs) {
+        if (backupBusy != null || pendingBackup != null) {
+            BackupReview(backupBusy, backupPlan, pendingBackup?.drama, cancel = {
+                pendingBackup = null
+                backupPlan = null
+            }) {
+                val input = pendingBackup ?: return@BackupReview
+                if (backupBusy != null) return@BackupReview
+                backupBusy = "正在合并书架与观看记录…"
+                videoScope.launch {
+                    var booksSaved = false
+                    try {
+                        viewModel.restoreBackup(input.books)
+                        booksSaved = true
+                        input.drama?.let(dramaViewModel::restoreDramaBackup)
+                        backupMessage = "已合并备份，本机阅读位置已保留"
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        backupMessage = when {
+                            booksSaved -> "书架已合并，观看记录合并未完成，请重新导入备份"
+                            e.message == "请等书籍下载完成后再合并" -> "请等书籍下载完成后再合并"
+                            else -> "书架合并未完成，请检查剩余空间后重试"
+                        }
+                    } finally {
+                        pendingBackup = null
+                        backupPlan = null
+                        backupBusy = null
+                    }
+                }
+            }
+        }
+        updateAvailable?.takeIf { showUpdatePrompt && backupBusy == null && pendingBackup == null }?.let { manifest ->
             AlertDialog(
                 onDismissRequest = { showUpdatePrompt = false },
                 title = { Text("发现新版本 ${manifest.versionName}") },
@@ -328,23 +388,16 @@ fun LovelyReaderApp(
                                 color = appColors().roseDust
                             )
                             if (isUpdateDownloadActive(progress)) {
-                                if (progress.phase == UpdateDownloadPhase.Connecting) {
+                                val fraction = progress.fraction?.takeIf { progress.phase != UpdateDownloadPhase.Connecting }
+                                if (fraction != null) {
                                     androidx.compose.material3.LinearProgressIndicator(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        progress = { fraction }, modifier = Modifier.fillMaxWidth(),
                                         color = appColors().roseDust,
                                         trackColor = appColors().almond.copy(alpha = .65f)
                                     )
-                                } else {
-                                    progress.fraction?.let { fraction ->
-                                        androidx.compose.material3.LinearProgressIndicator(
-                                            progress = { fraction },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            color = appColors().roseDust,
-                                            trackColor = appColors().almond.copy(alpha = .65f)
-                                        )
-                                    } ?: androidx.compose.material3.LinearProgressIndicator(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        color = appColors().roseDust,
+                                } else if (!LocalStill.current) {
+                                    androidx.compose.material3.LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(), color = appColors().roseDust,
                                         trackColor = appColors().almond.copy(alpha = .65f)
                                     )
                                 }
@@ -367,7 +420,13 @@ fun LovelyReaderApp(
                 }
             )
         }
-        Column(modifier = Modifier.fillMaxSize().background(appColors().cream)) {
+        val surface = when {
+            dramaEntry != null || tab == StarTab.Shows && screen == Screen.Shelf -> Cinema
+            screen == Screen.Shelf && tab != StarTab.Shelf -> NightSky
+            screen is Screen.Reader && viewModel.readerPreferences().second -> Cinema
+            else -> Rice
+        }
+        Column(modifier = Modifier.fillMaxSize().background(surface)) {
         BackHandler(
             enabled = dramaEntry == null &&
                 screen !is Screen.Reader &&
@@ -375,10 +434,14 @@ fun LovelyReaderApp(
         ) {
             viewModel.navigateBack()
         }
-        Box(
-            modifier = if (shouldShowSharedAppChrome(screen)) Modifier.fillMaxWidth().weight(1f)
-            else Modifier.fillMaxSize()
-        ) {
+        val layer = when (screen) {
+            Screen.Search, Screen.Settings -> 1
+            is Screen.Detail -> 2
+            is Screen.Reader -> 3
+            else -> 0
+        }
+        Box((if (shouldShowSharedAppChrome(screen)) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxSize())
+            .campScene(dramaEntry ?: screen, layer, enabled = dramaEntry == null && screen !is Screen.Reader, fullPage=true)) {
         if (dramaEntry != null) {
             StarBars(true, Cinema)
             StarTheaterColors {
@@ -399,24 +462,31 @@ fun LovelyReaderApp(
             }
         } else {
         // Keep this exact call-site for Search and Detail; branch-local calls recreate it.
-        if (shouldComposeBrowseSurface(screen)) browseScreen()
+        if (shouldComposeBrowseSurface(screen)) finderState.SaveableStateProvider("finder") { browseScreen() }
         when (val current = screen) {
-        Screen.Shelf, Screen.AudioBooks -> StarHub(
-            tab = tab, select = { tab = it },
-            library = viewModel, dramas = dramaViewModel,
-            onDrama = { dramaEntry = it }, onRead = readBook
-        )
+        Screen.Shelf, Screen.AudioBooks -> hubState.SaveableStateProvider("library") {
+            StarHub(
+                tab = tab, select = { tab = it },
+                library = viewModel, dramas = dramaViewModel,
+                onDrama = { dramaEntry = it }, onRead = readBook
+            )
+        }
 
         Screen.Search -> Unit
 
         is Screen.Detail -> {
+            val stored = shelf.firstOrNull { it.id == current.result.shelfKey || it.id == selectedDetail?.book?.id }
             BookDetailScreenWrapper(
+            added = stored,
+            transfer = stored?.let { transfers[it.id] },
+            busy = stored?.id in downloadingBookIds,
+            open = { stored?.let { readBook(it, null) } },
             result = current.result,
             detail = selectedDetail,
             onBack = viewModel::navigateBack,
             onAuthorClick = { author -> viewModel.openSearchFor(author) },
             onAddToShelf = {
-                viewModel.startDownloadToShelf(current.result, selectedDetail?.book)
+                viewModel.startDownloadToShelf(current.result, stored ?: selectedDetail?.book, keepBrowsing = true)
             },
             loadDetail = { viewModel.loadDetail(current.result) },
             experienceSwitch = {},
@@ -427,7 +497,7 @@ fun LovelyReaderApp(
         is Screen.Reader -> {
             val (initialFontSize, initialNightMode) = viewModel.readerPreferences()
             val initialLineSpacing = viewModel.readerLineSpacing()
-            val (initialIndex, initialOffset) = viewModel.lastReadPositionFor(current.bookId)
+            val position = remember(current.bookId) { viewModel.lastReadPositionFor(current.bookId) }
             ReaderScreen(
                 requestedMark = requestedMark,
                 existingMarks = viewModel.marks(current.bookId),
@@ -440,10 +510,10 @@ fun LovelyReaderApp(
                 initialFontSize = initialFontSize,
                 initialLineSpacing = initialLineSpacing,
                 initialNightMode = initialNightMode,
-                initialScrollIndex = initialIndex,
-                initialScrollOffset = initialOffset,
+                initialScrollIndex = position?.lastReadIndex ?: 0,
+                initialTextOffset = position?.textOffset,
                 loadChapter = { viewModel.loadChapter(current.bookId) },
-                onBack = { viewModel.openShelf() },
+                onBack = viewModel::closeReader,
                 onPositionChanged = { percent, index, offset ->
                     viewModel.updateProgress(current.bookId, percent, index, offset)
                 },
@@ -456,6 +526,8 @@ fun LovelyReaderApp(
 
         Screen.Settings -> SettingsScreen(
             notes = viewModel.notes(),
+            sourceStatus = viewModel.sourceStatus.collectAsState().value,
+            openFinder = { tab = StarTab.Shelf; viewModel.openSearch() },
             onBack = { viewModel.openShelf() },
             bottomBar = { StarBar(tab) { tab = it; viewModel.openShelf() } },
             currentTheme = appTheme,
@@ -507,6 +579,8 @@ fun LovelyReaderApp(
     }
 }
 
+internal val LocalPreparingCamp = androidx.compose.runtime.compositionLocalOf { false }
+
 @Composable
 private fun RandomSplash(
     splashBitmap: android.graphics.Bitmap?,
@@ -515,13 +589,14 @@ private fun RandomSplash(
 ) {
     val context = LocalContext.current
     var showSplash by rememberSaveable { mutableStateOf(true) }
-    var imageBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    var prepare by remember { mutableStateOf(false) }
+    var imageBitmap by remember(splashBitmap) { mutableStateOf(splashBitmap?.asImageBitmap()) }
 
     // Use the bitmap pre-decoded on the main thread before setContent when available;
     // fall back to decoding a random asset if the caller did not supply one.
     LaunchedEffect(splashBitmap) {
-        imageBitmap = splashBitmap?.asImageBitmap()
-            ?: withContext(Dispatchers.IO) {
+        if (imageBitmap == null && showSplash) {
+            imageBitmap = withContext(Dispatchers.IO) {
                 val files = context.assets.list("splash")?.filter {
                     it.endsWith(".png", ignoreCase = true) ||
                         it.endsWith(".jpg", ignoreCase = true) ||
@@ -536,19 +611,43 @@ private fun RandomSplash(
                     }
                 }.getOrNull()
             }
+        }
     }
 
     LaunchedEffect(Unit) {
-        val start = System.currentTimeMillis()
-        while (imageBitmap == null && System.currentTimeMillis() - start < 3000) {
+        if (!showSplash) {
+            onSplashReady()
+            return@LaunchedEffect
+        }
+        val start = android.os.SystemClock.uptimeMillis()
+        while (imageBitmap == null && android.os.SystemClock.uptimeMillis() - start < 3000) {
             delay(50)
         }
-        val elapsed = System.currentTimeMillis() - start
+        // Give the launch image its first frame. Use the existing display interval
+        // for layout work, without extending it or waiting for any provider.
+        if (imageBitmap != null) {
+            androidx.compose.runtime.withFrameNanos { }
+            androidx.compose.runtime.withFrameNanos { }
+            prepare = true
+        }
+        val elapsed = android.os.SystemClock.uptimeMillis() - start
         if (elapsed < 400) delay(400 - elapsed)
         showSplash = false
         onSplashReady()
     }
 
+    if (prepare || !showSplash) {
+        // The content keeps its identity on reveal. An unplaced subtree has no
+        // pointer target, and the cover hides its accessibility nodes as well.
+        Box(Modifier.fillMaxSize().layout { measurable, constraints ->
+            val page = measurable.measure(constraints)
+            layout(page.width, page.height) {
+                if (!showSplash) page.placeRelative(0, 0)
+            }
+        }.then(if (showSplash) Modifier.clearAndSetSemantics {} else Modifier)) {
+            CompositionLocalProvider(LocalPreparingCamp provides showSplash) { content() }
+        }
+    }
     if (showSplash) {
         Box(
             modifier = Modifier
@@ -564,13 +663,12 @@ private fun RandomSplash(
                 )
             }
         }
-    } else {
-        content()
     }
 }
 
 @Composable
 private fun BookDetailScreenWrapper(
+    added: Book?, transfer: BookDownloadStatus?, busy: Boolean, open: () -> Unit,
     result: SearchResult,
     detail: BookDetail?,
     onBack: () -> Unit,
@@ -584,6 +682,7 @@ private fun BookDetailScreenWrapper(
         loadDetail()
     }
     BookDetailScreen(
+        added = added, transfer = transfer, busy = busy, open = open,
         result = result,
         detail = detail,
         onBack = onBack,
@@ -601,4 +700,14 @@ private fun emptyBook(): Book {
         author = "老公的小书架",
         summary = "先去帮老婆找一本喜欢的故事吧。"
     )
+}
+
+// Android JSON exceptions can echo the entire private backup in their message.
+internal fun backupReadFailure(cause: Exception): String = when {
+    cause is java.io.IOException || cause is SecurityException ->
+        "无法读取备份，请重新选择本机上的文件"
+    cause.message == "备份格式版本不支持" -> "此版本无法读取这份备份，请检查应用版本"
+    cause.message == "备份校验失败" -> "备份校验失败，请选择未经修改的原文件"
+    cause.message == "备份中的书籍编号异常" -> "备份中的书籍编号异常，已取消导入"
+    else -> "未导入，文件不完整或格式有误，请重新选择营地备份"
 }

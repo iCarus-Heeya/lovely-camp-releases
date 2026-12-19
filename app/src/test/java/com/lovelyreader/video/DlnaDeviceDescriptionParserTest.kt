@@ -97,7 +97,7 @@ class DlnaDeviceDescriptionParserTest {
     @Test
     fun `zero responder diagnostic distinguishes blocked discovery from unsupported devices`() {
         assertEquals(
-            "未收到电视的 SSDP 响应；请检查电视投屏开关、访客网络或路由器 AP 隔离。",
+            "没找到电视。请打开电视的投屏功能，确认手机和电视连着同一个 Wi-Fi，并避开访客网络。",
             dlnaDiscoveryMessage(locationCount = 0, rendererCount = 0)
         )
     }
@@ -105,7 +105,7 @@ class DlnaDeviceDescriptionParserTest {
     @Test
     fun `non renderer diagnostic reports that devices responded`() {
         assertEquals(
-            "收到 2 个设备响应，但没有发现可用的 DLNA 播放服务。",
+            "发现 2 台设备，暂时没有可用的 DLNA 播放服务。",
             dlnaDiscoveryMessage(locationCount = 2, rendererCount = 0)
         )
     }

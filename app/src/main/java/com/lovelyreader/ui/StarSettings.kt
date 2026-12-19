@@ -44,6 +44,7 @@ import com.lovelyreader.update.*
 @Composable
 fun SettingsScreen(
     notes:List<String>, onBack:()->Unit, bottomBar:@Composable ()->Unit={},
+    sourceStatus:Map<String,String> = emptyMap(), openFinder:(()->Unit)?=null,
     currentTheme:AppTheme=AppTheme.Warm,onThemeChanged:(AppTheme)->Unit={},
     updateMessage:String="", updateAvailable:UpdateManifest?=null, updateDownloadProgress:UpdateDownloadProgress?=null,
     onCheckUpdate:()->Unit={},onInstallUpdate:(UpdateManifest)->Unit={},
@@ -77,7 +78,7 @@ fun SettingsScreen(
                             Icon(Icons.Outlined.Inventory2,null,tint=Gold)
                             Word("营地备份",19,Cloud,bold=true)
                         }
-                        Word("保存书架、书签、想看清单和阅读、观看进度。",14,Cloud,lines=3)
+                        Word("保存书架、书签、想看和进度。导入前可预览，本机封面和影片标记仅留在此设备。",14,Cloud,lines=6)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
                             Capsule("导入备份",Cloud.copy(.1f),Cloud,Icons.Outlined.FileOpen,Modifier.weight(1f),onImportBackup)
                             Capsule("导出备份",Gold,Pine,Icons.Outlined.SaveAlt,Modifier.weight(1f),onExportBackup)
@@ -87,6 +88,21 @@ fun SettingsScreen(
                 }
                 item {
                     SettingsGroup {
+                        val preferences = LocalStars.current
+                        val systemDisabled = !android.animation.ValueAnimator.areAnimatorsEnabled()
+                        Row(Modifier.fillMaxWidth().clip(CardForm).semantics {
+                            stateDescription = if (preferences.still) "已开启" else "已关闭"
+                        }.campClick(role=Role.Switch,action=preferences::toggleMotion).padding(vertical=6.dp),
+                            verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Word("减少动效",17,Pine,bold=true)
+                                Word(if(systemDisabled) "系统动画已关闭" else "减少换景、旋转和页面移动",13,Pine.copy(.77f),lines=3)
+                            }
+                            Switch(checked=preferences.still,onCheckedChange=null,
+                                colors=SwitchDefaults.colors(checkedTrackColor=Jade,checkedThumbColor=Cloud,
+                                    uncheckedTrackColor=Pine.copy(.1f),uncheckedThumbColor=Moss,uncheckedBorderColor=Pine.copy(.46f)))
+                        }
+                        HorizontalDivider(color=Pine.copy(.11f))
                         Word("阅读外观",18,Pine,bold=true)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                             listOf(Triple(AppTheme.Warm,"玫瑰晨曦",0xFFF2DFD3),Triple(AppTheme.PurpleMagenta,"紫红渐变",0xFFEACFEC),
@@ -124,7 +140,7 @@ fun SettingsScreen(
                             Word(formatUpdateDownloadProgress(progress),14,Jade,lines=4)
                             val fraction=progress.fraction
                             if(active && fraction!=null) LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth(),color=Jade)
-                            else if(active) LinearProgressIndicator(Modifier.fillMaxWidth(),color=Jade)
+                            else if(active && !LocalStill.current) LinearProgressIndicator(Modifier.fillMaxWidth(),color=Jade)
                         }
                         HorizontalDivider(color=Pine.copy(.1f))
                         SettingsDisclosure("版本记录",Icons.Outlined.History,history) {history=!history}
@@ -143,7 +159,8 @@ fun SettingsScreen(
                         SettingsDisclosure("来源管理",Icons.Outlined.Layers,sources) {sources=!sources}
                         if(sources){
                             Word("找书时会自动尝试以下书源，单个站点不可用时仍会显示其他结果。",14,Moss,lines=4)
-                            Word(bookSourceNames.values.joinToString("  ·  "),14,Jade,lines=5)
+                            SourceRows(sourceStatus)
+                            if (openFinder != null) Capsule("去找书",Jade,Cloud,Icons.Outlined.Search,Modifier.fillMaxWidth(),openFinder)
                         }
                     }
                 }
@@ -161,17 +178,57 @@ fun SettingsScreen(
 
 @Composable
 private fun SettingsGroup(content:@Composable ColumnScope.()->Unit) {
-    Column(Modifier.fillMaxWidth().background(Color.White.copy(.72f),CardForm)
+    Column(Modifier.fillMaxWidth().then(if(LocalStill.current) Modifier else Modifier.animateContentSize(tween(195,easing=CampEase)))
+        .background(Color.White.copy(.72f),CardForm)
         .border(.8.dp,Pine.copy(.11f),CardForm).padding(15.dp),
         verticalArrangement=Arrangement.spacedBy(10.dp),content=content)
 }
 
 @Composable
 private fun SettingsDisclosure(title:String,icon:ImageVector,open:Boolean,toggle:()->Unit){
-    Row(Modifier.fillMaxWidth().heightIn(min=44.dp).clickable(onClick=toggle),verticalAlignment=Alignment.CenterVertically,
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).campClick(action=toggle),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(10.dp)){
         Icon(icon,null,Modifier.size(20.dp),tint=Jade)
         Word(title,15,Pine,Modifier.weight(1f),bold=true)
-        Icon(if(open)Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,if(open)"收起" else "展开",tint=Moss)
+        val spin = animateFloatAsState(if(open) 180f else 0f,tween(if(LocalStill.current) 0 else 170),label="展开设置")
+        Icon(Icons.Outlined.ExpandMore,if(open)"收起" else "展开",Modifier.graphicsLayer { rotationZ=spin.value },tint=Moss)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BackupReview(busy: String?, plan: com.lovelyreader.data.BackupPlan?,
+                         drama: com.lovelyreader.video.VideoLibraryTransfer?,
+                         cancel: () -> Unit, confirm: () -> Unit) {
+    val latestBusy by rememberUpdatedState(busy)
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || latestBusy == null })
+    ModalBottomSheet(onDismissRequest = { if (busy == null) cancel() }, sheetState = sheet,
+        containerColor = Rice, dragHandle = null) {
+        SheetContrast(darkHeader=true,darkSheet=false)
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(22.dp).navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (busy != null) {
+                Word(busy, 18, Pine, lines = 3)
+                if (!LocalStill.current) LinearProgressIndicator(Modifier.fillMaxWidth(),color=Jade)
+            } else if (plan != null) {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Word("合并前确认",24,Pine,Modifier.weight(1f),bold=true)
+                    Orb(Icons.Outlined.Close,"取消合并",Pine,cancel)
+                }
+                Row(Modifier.fillMaxWidth().clip(CardForm).background(Pine).padding(vertical=19.dp)) {
+                    listOf("新书" to plan.newBooks, "新书签" to plan.newMarks, "离线正文" to plan.newFiles).forEach { (label,n) ->
+                        Column(Modifier.weight(1f), horizontalAlignment=Alignment.CenterHorizontally) {
+                            Word("+$n",23,Gold,bold=true)
+                            Word(label,13,Cloud,lines=2)
+                        }
+                    }
+                }
+                Word("保留本机所有书籍、书签与正文。${if (plan.localPositionsKept>0) "有 ${plan.localPositionsKept} 处阅读进度不同，将保留本机位置。" else "已有阅读位置保持不变。"}",15,Pine,lines=8)
+                if (drama != null) Word("备份含 ${drama.watchlist.size} 部想看、${drama.recentViewing.size} 条观看记录和 ${drama.checkpoints.size} 个断点。同一集保留较新的记录。",14,Moss,lines=6)
+                Capsule("确认合并",Jade,Cloud,Icons.Outlined.Check,Modifier.fillMaxWidth(),confirm)
+                TextButton(onClick=cancel,modifier=Modifier.fillMaxWidth()){Word("取消",15,Pine)}
+            }
+        }
     }
 }

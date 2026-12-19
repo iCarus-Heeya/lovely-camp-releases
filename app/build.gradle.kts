@@ -22,8 +22,8 @@ android {
         applicationId = "com.lovelyreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 134
-        versionName = "0.10.1"
+        versionCode = 137
+        versionName = "0.10.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

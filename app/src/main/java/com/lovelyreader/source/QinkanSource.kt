@@ -13,7 +13,7 @@ import com.lovelyreader.domain.SourceHealth
 import java.net.URI
 
 class QinkanSource(
-    private val http: HttpTextClient = HttpTextClient(),
+    private val http: HttpTextClient = HttpTextClient(connectTimeoutMillis=8_000,readTimeoutMillis=15_000,closeConnectionOnCancellation=true),
     private val discoveryHttp: HttpTextClient = HttpTextClient(
         connectTimeoutMillis = 6_000,
         readTimeoutMillis = 8_000
@@ -35,7 +35,7 @@ class QinkanSource(
     private val searchablePaths = listOf("/", "/npyq/", "/xdds/")
     private val downloadHosts = setOf("d3.qinkan.net")
 
-    override suspend fun search(query: String): List<SearchResult> = searchWithProgress(query) {}
+    override suspend fun search(query: String): List<SearchResult> = availableMatches(query)
 
     override suspend fun searchWithProgress(
         query: String, onMatches: (List<SearchResult>) -> Unit
@@ -65,17 +65,9 @@ class QinkanSource(
         val options = parseDownloadOptions(html).filter { it.allowed && it.format == "txt" }
         if (options.isEmpty()) return null
         val title = parseTitle(html).ifBlank { "全文TXT" }
-        for (option in options) {
-            val text = http.getWithProgress(option.url, referer = allowedUrl, onProgress = onProgress).trim()
-                .takeIf(SourceContentGuard::isReadableNovelText)
-                ?: continue
-            return ChapterContent(
-                title = title,
-                url = option.url,
-                content = text
-            )
+        return readTxtMirrors(title,options) { url ->
+            http.getWithProgress(url,referer=allowedUrl,onProgress=onProgress)
         }
-        return null
     }
 
     override suspend fun getDownloadOptions(bookUrl: String): List<DownloadOption> {
@@ -98,7 +90,7 @@ class QinkanSource(
         return parseListPage(http.get("$baseUrl$path", safety)).take(30)
     }
 
-    override suspend fun homepageFeatured(): CategoryBrowseResult = safeCategoryBrowse(10_000) {
+    override suspend fun homepageFeatured(): CategoryBrowseResult = safeCategoryBrowse(32_000) {
         parseHomepagePage(discoveryHttp.get("$baseUrl/", safety))
     }
 
@@ -216,7 +208,7 @@ class QinkanSource(
     }
 
     private suspend fun fetchCategoryPage(url: String, page: Int): CategoryBrowseResult =
-        safeCategoryBrowse(10_000) { parseCategoryListPage(discoveryHttp.get(url, safety), page) }
+        safeCategoryBrowse(32_000) { parseCategoryListPage(discoveryHttp.get(url, safety), page) }
 
     private fun extractListBoxBody(html: String): String? {
         val open = Regex(

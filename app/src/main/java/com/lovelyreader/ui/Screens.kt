@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,8 +32,13 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,8 +78,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -131,9 +135,9 @@ import com.lovelyreader.update.UpdateHistoryEntry
 import com.lovelyreader.update.formatUpdateDownloadProgress
 import com.lovelyreader.update.isUpdateDownloadActive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.absoluteValue
@@ -388,7 +392,7 @@ internal fun ReaderScreen(
     initialLineSpacing: Int = 16,
     initialNightMode: Boolean,
     initialScrollIndex: Int,
-    initialScrollOffset: Int,
+    initialTextOffset: Int?,
     loadChapter: suspend () -> Unit,
     onBack: () -> Unit,
     onPositionChanged: (percent: Int, index: Int, offset: Int) -> Unit,
@@ -426,17 +430,13 @@ internal fun ReaderScreen(
     } else {
         appColors().cream
     }
-    val toolbarColor = if (nightMode) {
-        Color(0xCC2A2420)
-    } else {
-        Color(0xCCFFFDF9)
-    }
+    StarBars(nightMode,readerChrome)
     val readerScope = rememberCoroutineScope()
     val activityView = LocalView.current
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var find by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    var jumpBack by remember { mutableStateOf<Int?>(null) }
+    var jumpBack by remember(book.id) { mutableStateOf<ReadingOrigin?>(null) }
     var timer by remember { mutableStateOf(0) }
     var timerPanel by remember { mutableStateOf(false) }
     var markers by remember(book.id) { mutableStateOf(existingMarks) }
@@ -450,14 +450,12 @@ internal fun ReaderScreen(
 
 
     var currentProgress by remember { mutableStateOf(0f) }
-    var dragProgress by remember { mutableStateOf<Float?>(null) }
-    var showProgressSlider by remember { mutableStateOf(false) }
+    var previewProgress by remember(book.id) { mutableStateOf<Float?>(null) }
     var showReaderChrome by remember { mutableStateOf(true) }
     var showReaderBottomMenu by remember { mutableStateOf(false) }
     var showCatalog by remember { mutableStateOf(false) }
 
-    var hasRestoredPosition by remember(book.id) { mutableStateOf(false) }
-    var scrollSaveJob by remember { mutableStateOf<Job?>(null) }
+    val quiet = LocalStill.current
     LaunchedEffect(book.id) {
         loadChapter()
     }
@@ -468,6 +466,7 @@ internal fun ReaderScreen(
     }
 
     Scaffold(
+        modifier = Modifier.fillMaxSize().background(readerChrome).safeDrawingPadding(),
         topBar = {},
         bottomBar = {},
         containerColor = readerChrome
@@ -487,6 +486,7 @@ internal fun ReaderScreen(
                 .background(if (nightMode) readerChrome else Color.Transparent)
         ) {
             val density = LocalDensity.current
+            val compactReader = density.fontScale > 1.12f || maxWidth < 350.dp
             // Keep paginated text out of the overlaid reader chrome. Without
             // these insets the first/last lines bleed through the toolbar and
             // bottom menu, unlike the high-fidelity reader concept.
@@ -513,42 +513,80 @@ internal fun ReaderScreen(
             // measured. Clearing this state on every font click made the
             // reader flash blank and recreated the pager from its old start
             // index, which looked like the whole book had reloaded.
-            var pages by remember(rawText, pageWidthPx, pageHeightPx) {
+            val viewport = ReaderViewport(pageWidthPx, pageHeightPx, density.density, density.fontScale)
+            var hasRestoredPosition by remember(book.id, viewport) {
+                mutableStateOf(false)
+            }
+            var pages by remember(rawText, viewport) {
                 mutableStateOf(listOf<String>())
             }
-            var chapters by remember(rawText, pageWidthPx, pageHeightPx) {
+            var chapters by remember(rawText, viewport) {
                 mutableStateOf(listOf<ReaderChapter>())
             }
             var pageLayoutGeneration by remember(book.id) { mutableStateOf(0) }
-            LaunchedEffect(rawText, fontSize, lineSpacing, pageWidthPx, pageHeightPx) {
+            var layoutReady by remember(book.id, viewport) { mutableStateOf(false) }
+            var starts by remember(rawText, viewport) { mutableStateOf(IntArray(0)) }
+            var pendingAnchor by remember(book.id) { mutableStateOf<Int?>(null) }
+            var pendingFontProgress by remember(book.id) { mutableStateOf<Float?>(null) }
+            // Do not draw the previous page cuts with larger glyphs while measuring.
+            var displayStyle by remember(book.id) { mutableStateOf(textStyle) }
+            var exactOffset by remember(book.id) { mutableStateOf(initialTextOffset) }
+            var partialChars by remember(book.id) { mutableStateOf(0) }
+            LaunchedEffect(rawText, fontSize, lineSpacing, viewport) {
                 if (rawText.isBlank() || pageWidthPx <= 0 || pageHeightPx <= 0) return@LaunchedEffect
-                val cacheKey = PageCacheKey(book.id, rawText.hashCode(), fontSize, lineSpacing, pageWidthPx, pageHeightPx)
+                val cacheKey = PageCacheKey(book.id, rawText.hashCode(), fontSize, lineSpacing, viewport)
                 val cached = readerPageCache[cacheKey]
                 if (cached != null && cached.pages.isNotEmpty() && rawText.isNotBlank()) {
+                    displayStyle = textStyle
+                    starts = cached.starts
                     pages = cached.pages
                     chapters = cached.chapters
+                    layoutReady = true
                     pageLayoutGeneration++
                     return@LaunchedEffect
                 }
+                val anchor = pendingAnchor
+                val stream = (pages.isEmpty() && requestedMark == null) || anchor != null
+                var firstBatch = true
+                layoutReady = false
                 val result = withContext(Dispatchers.Default) {
                     paginateReaderText(rawText, textStyle, textMeasurer, pageWidthPx, pageHeightPx,
-                        includeFrontMatter = LOCAL_TXT in book.sourceIds)
+                        includeFrontMatter = LOCAL_TXT in book.sourceIds,
+                        previewFrom = if (stream) savedIndex.coerceAtLeast(0) else null,
+                        resumeOffset = anchor ?: exactOffset) { partial ->
+                        val chars = partial.starts.last() + partial.pages.last().length
+                        withContext(Dispatchers.Main.immediate) {
+                            displayStyle = textStyle
+                            if (firstBatch && anchor != null) pageLayoutGeneration++
+                            firstBatch = false
+                            starts = partial.starts
+                            pages = partial.pages
+                            chapters = partial.chapters
+                            partialChars = chars
+                        }
+                    }
                 }
+                displayStyle = textStyle
+                starts = result.starts
                 pages = result.pages
                 chapters = result.chapters
+                layoutReady = true
                 if (result.pages.isNotEmpty()) {
                     if (readerPageCache.size >= PerformancePolicy.readerPageCacheLimit) {
                         readerPageCache.remove(readerPageCache.keys.first())
+                    }
+                    readerPageCache[cacheKey] = result
+                    pageLayoutGeneration++
                 }
-                readerPageCache[cacheKey] = CachedReaderPages(result.pages, result.chapters)
-                pageLayoutGeneration++
-            }
             }
             val pagerState = if (pages.isNotEmpty()) {
-                rememberPagerState(
-                    initialPage = initialScrollIndex.coerceIn(0, pages.size - 1),
-                    pageCount = { pages.size }
-                )
+                // A saved numeric page from a different viewport must not override the text anchor.
+                key(book.id, viewport) {
+                    rememberPagerState(
+                        initialPage = pageAtOffset(starts,exactOffset,savedIndex),
+                        pageCount = { pages.size }
+                    )
+                }
             } else {
                 null
             }
@@ -557,10 +595,11 @@ internal fun ReaderScreen(
             // changes. Capture the current logical progress before starting
             // that work, then map it to the new page count when the result is
             // ready. This keeps the reader at the same part of the book.
-            var pendingFontProgress by remember(book.id) { mutableStateOf<Float?>(null) }
             fun requestFontSize(nextSize: Int) {
                 val next = nextSize.coerceIn(14, 24)
                 if (next != fontSize) {
+                    pendingAnchor = if (pagerState?.currentPage == savedIndex && exactOffset != null) exactOffset
+                        else starts.getOrNull(pagerState?.currentPage ?: -1)
                     pendingFontProgress = currentProgress
                     fontSize = next
                 }
@@ -569,6 +608,8 @@ internal fun ReaderScreen(
             fun requestLineSpacing(nextSpacing: Int) {
                 val next = nextSpacing.coerceIn(12, 32)
                 if (next != lineSpacing) {
+                    pendingAnchor = if (pagerState?.currentPage == savedIndex && exactOffset != null) exactOffset
+                        else starts.getOrNull(pagerState?.currentPage ?: -1)
                     pendingFontProgress = currentProgress
                     lineSpacing = next
                 }
@@ -581,6 +622,7 @@ internal fun ReaderScreen(
                         showBottomMenu = showReaderBottomMenu
                     )
                 )
+                previewProgress = null
                 showReaderChrome = nextState.showChrome
                 showReaderBottomMenu = nextState.showBottomMenu
             }
@@ -588,27 +630,45 @@ internal fun ReaderScreen(
             fun saveCurrentPosition() {
                 if (pages.isEmpty() || pagerState == null || !hasRestoredPosition) return
                 val page = pagerState.currentPage.coerceIn(0,pages.lastIndex)
-                if (page == savedIndex && requestedMark == null) return
+                if (pendingFontProgress != null) return
+                val start = starts.getOrNull(page) ?: return
+                val position = if (requestedMark == null && page == pageAtOffset(starts,exactOffset,savedIndex))
+                    exactOffset ?: start else start
+                if (page == savedIndex && position == exactOffset && requestedMark == null &&
+                    !(layoutReady && partialChars>0)) return
                 savedIndex = page
-                val percent = (100f * page / pages.lastIndex.coerceAtLeast(1)).roundToInt()
-                onPositionChanged(percent, page, 0)
+                exactOffset = position
+                val percent = if (layoutReady) readerPercent(page,pages.size)
+                    else (100.0 * start / rawText.length.coerceAtLeast(1))
+                        .roundToInt().coerceIn(0,99)
+                if (layoutReady) partialChars = 0
+                onPositionChanged(percent, page, position)
             }
 
             val navigateBack = {
-                scrollSaveJob?.cancel()
                 saveCurrentPosition()
                 onBack()
             }
-            BackHandler(onBack = navigateBack)
+            BackHandler {
+                when {
+                    showCatalog -> showCatalog = false
+                    previewProgress != null -> previewProgress = null
+                    showReaderBottomMenu -> showReaderBottomMenu = false
+                    timer > 0 -> timer = 0
+                    else -> navigateBack()
+                }
+            }
 
             if (pagerState != null) {
-                LaunchedEffect(pages.size, book.id) {
+                LaunchedEffect(pages.size, book.id, layoutReady) {
                     if (pagerState.currentPage >= pages.size) {
                         pagerState.scrollToPage(pages.size - 1)
                     }
                     snapshotFlow { pagerState.currentPage to pagerState.currentPageOffsetFraction }
                         .collect { (page, offset) ->
-                            currentProgress = if (pages.size <= 1) {
+                            currentProgress = if (!layoutReady) {
+                                (partialChars.toFloat() / rawText.length.coerceAtLeast(1) * page / pages.size).coerceIn(0f,.99f)
+                            } else if (pages.size <= 1) {
                                 0f
                             } else {
                                 (((page + offset).coerceIn(0f, pages.size.toFloat() - 1f)) / (pages.size - 1)).coerceIn(0f, 1f)
@@ -616,15 +676,12 @@ internal fun ReaderScreen(
                         }
                 }
 
-                LaunchedEffect(pages.size, book.id) {
+                LaunchedEffect(pagerState, pages.size, book.id, layoutReady) {
                     snapshotFlow { pagerState.isScrollInProgress }
-                        .collect { scrolling ->
-                            if (!scrolling && dragProgress == null && hasRestoredPosition) {
-                                scrollSaveJob?.cancel()
-                                scrollSaveJob = readerScope.launch {
-                                    delay(200)
-                                    saveCurrentPosition()
-                                }
+                        .collectLatest { scrolling ->
+                            if (!scrolling) {
+                                delay(200)
+                                if (previewProgress == null) saveCurrentPosition()
                             }
                         }
                 }
@@ -632,20 +689,27 @@ internal fun ReaderScreen(
                 LaunchedEffect(pageLayoutGeneration, book.id) {
                     if (pages.isEmpty()) return@LaunchedEffect
                     val pendingProgress = pendingFontProgress
+                    // The first streamed batch already includes the requested location.
+                    // Restore it before allowing a settled pager to persist its numeric index.
                     if (pendingProgress != null) {
-                        val target = readerPageForProgress(pendingProgress, pages.size)
+                        val approximate = readerPageForProgress(pendingProgress, pages.size)
+                        val target = pageAtOffset(starts,pendingAnchor,approximate)
+                        if (pagerState.currentPage != target) pagerState.scrollToPage(target)
+                        exactOffset = pendingAnchor
+                        pendingAnchor = null
                         pendingFontProgress = null
-                        if (pagerState.currentPage != target) {
-                            pagerState.scrollToPage(target)
-                        }
-                        currentProgress = if (pages.size <= 1) {
+                        hasRestoredPosition = true
+                        saveCurrentPosition()
+                        currentProgress = if (!layoutReady) pendingProgress else if (pages.size <= 1) {
                             0f
                         } else {
                             (target.toFloat() / (pages.size - 1)).coerceIn(0f, 1f)
                         }
                     } else if (!hasRestoredPosition && chapterContent != null) {
-                        val target = requestedMark?.let { markDestination(it, pages) } ?: initialScrollIndex.coerceIn(0, pages.size - 1)
-                        if (target > 0) {
+                        val target = requestedMark?.let {
+                            withContext(Dispatchers.Default) { markDestination(it,pages) }
+                        } ?: pageAtOffset(starts,exactOffset,savedIndex)
+                        if (pagerState.currentPage != target) {
                             pagerState.scrollToPage(target)
                         }
                         currentProgress = if (pages.size <= 1) {
@@ -660,42 +724,88 @@ internal fun ReaderScreen(
             }
 
             if (pagerState != null) {
-                LaunchedEffect(timer, pagerState.currentPage, pagerState.isScrollInProgress) {
-                    if (timer > 0 && !pagerState.isScrollInProgress) {
+                // An automatic animation also changes currentPage and isScrollInProgress.
+                // Keying the effect to those two values would cancel its own page turn.
+                val endPage by rememberUpdatedState(pages.lastIndex)
+                val fullyLoaded by rememberUpdatedState(layoutReady)
+                LaunchedEffect(timer, pagerState, quiet) {
+                    while (timer > 0) {
                         delay(timer * 1000L)
-                        if (activityView.hasWindowFocus() && pagerState.currentPage < pages.lastIndex) {
-                            pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                        } else timer=0
+                        when {
+                            !activityView.hasWindowFocus() -> timer = 0
+                            pagerState.isScrollInProgress -> continue
+                            pagerState.currentPage < endPage ->
+                                pagerState.goTo(pagerState.currentPage + 1, quiet)
+                            fullyLoaded -> timer = 0
+                        }
                     }
                 }
+                // A separate overlay would steal the pager's horizontal gesture stream.
+                val gestures = Modifier.pointerInput(pages,showReaderChrome,showReaderBottomMenu,startPadding,topPadding) {
+                        detectTapGestures(onPress = { if (timer>0) timer=0 },
+                            onLongPress = { point ->
+                                if (showReaderBottomMenu) return@detectTapGestures
+                                val current = pagerState.currentPage
+                                val text = pages.getOrNull(current) ?: return@detectTapGestures
+                                val at = textLayouts[current]?.getOffsetForPosition(
+                                    point - androidx.compose.ui.geometry.Offset(startPadding.toPx(),topPadding.toPx())
+                                )?.coerceIn(0,text.length) ?: 0
+                                val line = text.substring(0,at).substringAfterLast('\n')+text.substring(at).substringBefore('\n')
+                                val quote = line.trim().ifBlank { text.trim() }.take(180)
+                                val mark = StarMark(current,quote,quote.take(24))
+                                if (markers.none { it.label == mark.label() }) {
+                                    onSaveMark(mark)
+                                    markers = markers + com.lovelyreader.domain.Bookmark(book.id, chapterContent?.url.orEmpty(), mark.label())
+                                }
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                ctx.tip("摘录已放入足迹")
+                            }) { offset ->
+                            val width = size.width
+                            when {
+                                showReaderBottomMenu -> toggleReaderChrome()
+                                offset.x < width * 0.33f -> {
+                                    val target = (pagerState.currentPage - 1).coerceAtLeast(0)
+                                    if (target != pagerState.currentPage) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        readerScope.launch { pagerState.goTo(target, quiet) }
+                                    }
+                                }
+                                offset.x > width * 0.67f -> {
+                                    val target = (pagerState.currentPage + 1).coerceAtMost(pages.size - 1)
+                                    if (target != pagerState.currentPage) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        readerScope.launch { pagerState.goTo(target, quiet) }
+                                    }
+                                }
+                                else -> {
+                                    toggleReaderChrome()
+                                }
+                            }
+                        }
+                    }
                 HorizontalPager(
                     state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
+                    userScrollEnabled = !showReaderBottomMenu,
+                    modifier = Modifier.fillMaxSize().then(gestures),
                     beyondViewportPageCount = 1
                 ) { page ->
-                    val pageOffset = (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
-                    val absOffset = pageOffset.absoluteValue.coerceIn(0f, 1f)
-                    val rightShadowAlpha by animateFloatAsState(
-                        targetValue = if (pageOffset <= 0f) 0.16f else 0.06f,
-                        label = "rightShadow"
-                    )
-                    val leftShadowAlpha by animateFloatAsState(
-                        targetValue = if (pageOffset >= 0f) 0.12f else 0.04f,
-                        label = "leftShadow"
-                    )
                     Box(modifier = Modifier.fillMaxSize().drawWithContent {
                         drawContent()
-                        val fold = absOffset * size.width * .35f
-                        if (fold > 1f) {
-                            val path = androidx.compose.ui.graphics.Path().apply {
-                                moveTo(size.width-fold,size.height)
-                                lineTo(size.width,size.height-fold)
-                                lineTo(size.width-fold*.86f,size.height-fold*.86f)
-                                close()
+                        if (!quiet) {
+                            // Only invalidate drawing while dragging. The text remains typeset once.
+                            val offset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                .coerceIn(-1f, 1f)
+                            val intensity = kotlin.math.sin(offset.absoluteValue * kotlin.math.PI).toFloat().coerceAtLeast(0f)
+                            if (intensity > .001f) {
+                                val edge = (8.dp.toPx() + size.width * .17f * intensity)
+                                val shadow = Color.Black.copy(alpha = .20f * intensity)
+                                val glint = Color.White.copy(alpha = (if (nightMode) .035f else .24f) * intensity)
+                                if (offset >= 0) drawRect(Brush.horizontalGradient(
+                                    0f to Color.Transparent, .72f to shadow, 1f to glint,
+                                    startX = size.width-edge, endX=size.width))
+                                else drawRect(Brush.horizontalGradient(
+                                    0f to shadow, .54f to glint, 1f to Color.Transparent, endX=edge))
                             }
-                            drawPath(path,Brush.linearGradient(listOf(readerChrome,readerTextColor.copy(.48f)),
-                                androidx.compose.ui.geometry.Offset(size.width-fold,size.height-fold),
-                                androidx.compose.ui.geometry.Offset(size.width,size.height)))
                         }
                     }) {
                         Box(
@@ -720,160 +830,118 @@ internal fun ReaderScreen(
                                 } else Text(
                                     text = pageHighlights(pages[page],query),
                                     onTextLayout = { textLayouts[page]=it },
-                                    style = textStyle.copy(color = readerTextColor)
+                                    style = displayStyle.copy(color = readerTextColor)
                                 )
                             }
                         }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .fillMaxHeight()
-                                .width(8.dp)
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(Color.Transparent, Color.Black.copy(alpha = rightShadowAlpha * (1f - absOffset * 0.5f)))
-                                    )
-                                )
-                        )
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .fillMaxHeight()
-                                .width(8.dp)
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(Color.Black.copy(alpha = leftShadowAlpha * (1f - absOffset * 0.5f)), Color.Transparent)
-                                    )
-                                )
-                        )
                     }
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(pages,showReaderChrome,timer) {
-                        detectTapGestures(onPress = { if (timer>0) timer=0 },
-                            onLongPress = { point ->
-                                val current = pagerState?.currentPage ?: return@detectTapGestures
-                                val text = pages.getOrNull(current) ?: return@detectTapGestures
-                                val at = textLayouts[current]?.getOffsetForPosition(
-                                    point - androidx.compose.ui.geometry.Offset(startPadding.toPx(),topPadding.toPx())
-                                )?.coerceIn(0,text.length) ?: 0
-                                val line = text.substring(0,at).substringAfterLast('\n')+text.substring(at).substringBefore('\n')
-                                val quote = line.trim().ifBlank { text.trim() }.take(180)
-                                val mark = StarMark(current,quote,quote.take(24))
-                                if (markers.none { it.label == mark.label() }) {
-                                    onSaveMark(mark)
-                                    markers = markers + com.lovelyreader.domain.Bookmark(book.id, chapterContent?.url.orEmpty(), mark.label())
-                                }
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                ctx.tip("摘录已放入足迹")
-                            }) { offset ->
-                            val width = size.width
-                            when {
-                                offset.x < width * 0.33f && pagerState != null -> {
-                                    val target = (pagerState.currentPage - 1).coerceAtLeast(0)
-                                    if (target != pagerState.currentPage) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        readerScope.launch { pagerState.animateScrollToPage(target) }
-                                    }
-                                }
-                                offset.x > width * 0.67f && pagerState != null -> {
-                                    val target = (pagerState.currentPage + 1).coerceAtMost(pages.size - 1)
-                                    if (target != pagerState.currentPage) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        readerScope.launch { pagerState.animateScrollToPage(target) }
-                                    }
-                                }
-                                else -> {
-                                    toggleReaderChrome()
-                                }
-                            }
-                        }
-                    }
-            )
+            fun visitPage(target: Int) {
+                if (pagerState == null || target !in pages.indices) return
+                val current = pagerState.currentPage
+                jumpBack = readingOrigin(jumpBack, current, target, starts, exactOffset.takeIf { current == savedIndex })
+                timer = 0
+                previewProgress = null
+                showReaderBottomMenu = false
+                showReaderChrome = false
+                readerScope.launch { pagerState.scrollToPage(target); saveCurrentPosition() }
+            }
 
             if (pagerState != null) {
-                if (find) FindPassage(pages,query,{find=false}) { target, phrase ->
+                if (find) FindPassage(pages,query,nightMode,{find=false}) { target, phrase ->
                     find=false
                     query=phrase
-                    if (jumpBack==null) jumpBack=pagerState.currentPage
-                    showReaderBottomMenu=false
-                    readerScope.launch { pagerState.scrollToPage(target) }
+                    visitPage(target)
                 }
-                if (timerPanel) androidx.compose.material3.AlertDialog(
-                    onDismissRequest={timerPanel=false},title={Text("自动翻页")},
-                    text={Column { listOf(5,10,15,30,60).forEach { seconds ->
-                        TextButton(onClick={timerPanel=false; timer=seconds; showReaderChrome=false; showReaderBottomMenu=false}) {
-                            Text("每 $seconds 秒翻一页")
-                        }
-                    } }},confirmButton={TextButton(onClick={timerPanel=false}){Text("关闭")}})
+                if (timerPanel) PageTimer(nightMode,{timerPanel=false}) { seconds ->
+                    timerPanel=false
+                    timer=seconds
+                    showReaderChrome=false
+                    showReaderBottomMenu=false
+                }
                 val page=pagerState.currentPage
-                if (timer>0 || jumpBack!=null || !showReaderBottomMenu) Row(
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(readerChrome.copy(.88f)).padding(horizontal=18.dp,vertical=3.dp),
+                if (!showReaderBottomMenu) Row(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(readerChrome.copy(.9f))
+                        .drawWithContent {
+                            drawContent()
+                            if (layoutReady) drawLine((if(nightMode) Gold else Jade).copy(.78f), androidx.compose.ui.geometry.Offset.Zero,
+                                androidx.compose.ui.geometry.Offset(size.width * currentProgress.coerceIn(0f,1f),0f),1.5.dp.toPx())
+                        }.padding(horizontal=18.dp,vertical=3.dp),
                     verticalAlignment=Alignment.CenterVertically) {
-                    Word(chapters.lastOrNull { it.startPageIndex<=page }?.title ?: book.title,12,readerTextColor.copy(.68f),Modifier.weight(1f))
-                    val origin=jumpBack
-                    if (origin!=null) Word("回到第 ${origin+1} 页",13,readerTextColor,Modifier.clickable {
-                        readerScope.launch { pagerState.scrollToPage(origin.coerceAtMost(pages.lastIndex)) }
-                        query="";jumpBack=null
-                    }.padding(8.dp))
-                    else if(timer>0) Word("停止自动翻页",13,readerTextColor,Modifier.clickable {timer=0}.padding(8.dp))
-                    else Word("${page+1} / ${pages.size}",12,readerTextColor.copy(.67f))
+                    Word(chapters.getOrNull(readingChapterIndex(chapters,page))?.title ?: book.title,12,readerTextColor.copy(.68f),Modifier.weight(1f))
+                    val origin = jumpBack?.page(starts)
+                    if (origin != null) {
+                        Word("回到第 ${origin+1} 页", 13, readerTextColor, Modifier.campClick {
+                            readerScope.launch { pagerState.scrollToPage(origin.coerceIn(pages.indices)); saveCurrentPosition() }
+                            query = ""
+                            jumpBack = null
+                        }.padding(8.dp))
+                        IconButton(onClick = { jumpBack = null; query = "" }, modifier = Modifier.size(38.dp)) {
+                            Icon(Icons.Outlined.Close, "留在此处", modifier = Modifier.size(17.dp), tint = readerTextColor)
+                        }
+                    }
+                    else if(timer>0) Word("停止自动翻页",13,readerTextColor,Modifier.campClick {timer=0}.padding(8.dp))
+                    else Word(if (layoutReady) "${page+1} / ${pages.size}" else "第 ${page+1} 页 · 排版中",12,readerTextColor.copy(.67f))
                 }
             }
 
             AnimatedVisibility(
                 visible = showReaderChrome,
                 modifier = Modifier.align(Alignment.TopCenter),
-                enter = fadeIn() + slideInVertically { -it },
-                exit = fadeOut() + slideOutVertically { -it }
+                enter = if (quiet) androidx.compose.animation.EnterTransition.None else fadeIn() + slideInVertically { -it },
+                exit = if (quiet) androidx.compose.animation.ExitTransition.None else fadeOut() + slideOutVertically { -it }
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(readerChrome)
-                        .padding(horizontal = 18.dp, vertical = 0.dp),
+                        .padding(horizontal = 4.dp, vertical = 0.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = navigateBack) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = readerTextColor)
                     }
-                    Text(
-                        book.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = readerTextColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Word(book.title,17,readerTextColor,Modifier.weight(1f),bold=true)
                     if (pagerState!=null) {
                         val page = pagerState.currentPage
                         val existing = markers.firstOrNull {
                             val m = StarMark.read(it)
                             m?.page == page && m.quote.isBlank()
                         }
-                        IconButton(onClick={ find=true },modifier=Modifier.size(36.dp)) {
+                        IconButton(enabled=layoutReady,onClick={ find=true }) {
                             Icon(Icons.Outlined.Search,"查找原文",tint=readerTextColor)
                         }
-                        IconButton(onClick={timerPanel=true},modifier=Modifier.size(36.dp)) {
+                        if (!showReaderBottomMenu) IconButton(onClick={timerPanel=true}) {
                             Icon(Icons.Outlined.Timer,"自动翻页",tint=readerTextColor)
                         }
                         IconButton(onClick={
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if(existing!=null) { onRemoveMark(existing); markers=markers-existing }
                             else {
                                 val mark=StarMark(page,"",pages[page].trim().take(24))
                                 onSaveMark(mark)
                                 markers=markers+com.lovelyreader.domain.Bookmark(book.id,chapterContent?.url.orEmpty(),mark.label())
                             }
-                        },modifier=Modifier.size(36.dp)) {
-                            Icon(if(existing!=null) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,if(existing!=null)"移除书签" else "添加书签",tint=readerTextColor)
+                        }) {
+                            Icon(if(existing!=null) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkBorder,
+                                if(existing!=null)"移除书签" else "添加书签",Modifier.campScene(existing!=null, animateInitial=false),
+                                tint=if(existing!=null) (if(nightMode) Gold else Jade) else readerTextColor)
                         }
                     }
-                    TextButton(onClick = { showProgressSlider = !showProgressSlider }) {
-                        Text(progressLabelOverride ?: String.format(Locale.US, "%.1f%%", currentProgress * 100f), color = readerTextColor)
+                    if (!showReaderBottomMenu && pagerState!=null) TextButton(enabled=layoutReady, onClick = {
+                        showReaderBottomMenu = true
+                        previewProgress = pageFraction(pagerState.currentPage,pages.size)
+                    },
+                        contentPadding=androidx.compose.foundation.layout.PaddingValues(horizontal=4.dp)) {
+                        val label = when {
+                            !layoutReady -> "排版中"
+                            progressLabelOverride!=null -> progressLabelOverride
+                            compactReader -> "${readerPercent(pagerState.currentPage,pages.size)}%"
+                            else -> String.format(Locale.US, "%.1f%%", currentProgress * 100f)
+                        }
+                        Text(label,color=readerTextColor,style=MaterialTheme.typography.labelMedium,maxLines=1)
                     }
                 }
             }
@@ -881,140 +949,33 @@ internal fun ReaderScreen(
             AnimatedVisibility(
                 visible = showReaderChrome && showReaderBottomMenu,
                 modifier = Modifier.align(Alignment.BottomCenter),
-                enter = fadeIn() + slideInVertically { it },
-                exit = fadeOut() + slideOutVertically { it }
+                enter = if (quiet) androidx.compose.animation.EnterTransition.None else
+                    fadeIn(androidx.compose.animation.core.tween(100)) +
+                        slideInVertically(androidx.compose.animation.core.tween(240,easing=CampEase)) { it },
+                exit = if (quiet) androidx.compose.animation.ExitTransition.None else
+                    fadeOut(androidx.compose.animation.core.tween(135)) +
+                        slideOutVertically(androidx.compose.animation.core.tween(165)) { it }
             ) {
-                ReaderBottomMenu(
-                    nightMode = nightMode,
-                    fontSize = fontSize,
-                    lineSpacing = lineSpacing,
-                    currentProgress = currentProgress,
-                    onNightModeToggle = { nightMode = !nightMode },
-                    onFontSizeChange = ::requestFontSize,
-                    onLineSpacingChange = ::requestLineSpacing,
-                    onProgressClick = { showProgressSlider = !showProgressSlider },
-                    onCatalogClick = { showCatalog = !showCatalog }
+                if (pagerState != null) ReaderControls(
+                    dark = nightMode, title = book.title, pages = pages, chapters = chapters,
+                    current = pagerState.currentPage.coerceIn(pages.indices), ready = layoutReady,
+                    percent = currentProgress, draft = previewProgress, preview = { previewProgress = it },
+                    commit = ::visitPage, font = fontSize, line = lineSpacing, theme = { nightMode = !nightMode },
+                    size = ::requestFontSize, spacing = ::requestLineSpacing, catalog = { showCatalog = true },
+                    timer = { timerPanel = true }
                 )
             }
 
-            if (showProgressSlider) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.3f))
-                        .clickable { showProgressSlider = false },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(0.85f),
-                        color = toolbarColor,
-                        shape = RoundedCornerShape(16.dp),
-                        shadowElevation = 4.dp
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                String.format(Locale.US, "%.2f%%", (dragProgress ?: currentProgress) * 100f),
-                                color = readerTextColor,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Slider(
-                                value = dragProgress ?: currentProgress,
-                                onValueChange = { dragProgress = it },
-                                onValueChangeFinished = {
-                                    val denominator = (pages.size - 1).coerceAtLeast(1)
-                                    val currentProgressValue = dragProgress ?: currentProgress
-                                    val targetIndex = (currentProgressValue * denominator)
-                                        .roundToInt()
-                                        .coerceIn(0, pages.size - 1)
-                                    val percent = (currentProgressValue * 100).roundToInt().coerceIn(0, 100)
-                                    dragProgress = null
-                                    showProgressSlider = false
-                                    pagerState?.let { state ->
-                                        readerScope.launch {
-                                            state.animateScrollToPage(targetIndex)
-                                        }
-                                    }
-                                    onPositionChanged(percent, targetIndex, 0)
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    }
-                }
+            if (showCatalog && pagerState!=null) {
+                ReaderCatalogue(book.title,chapters,pagerState.currentPage,layoutReady,nightMode,
+                    close={showCatalog=false}, jump=::visitPage)
             }
 
-            if (showCatalog) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.3f))
-                        .clickable { showCatalog = false },
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .fillMaxHeight(0.62f),
-                        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                        color = readerChrome,
-                        shadowElevation = 8.dp
-                    ) {
-                        Column {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "目录",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = readerTextColor
-                                )
-                            }
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                val currentPage = pagerState?.currentPage ?: 0
-                                items(chapters) { chapter ->
-                                    val isCurrent = currentPage >= chapter.startPageIndex &&
-                                        currentPage < (chapters.getOrNull(chapters.indexOf(chapter) + 1)?.startPageIndex ?: pages.size)
-                                    Text(
-                                        text = chapter.title,
-                                        fontSize = 14.sp,
-                                        color = if (isCurrent) appColors().roseBeige else readerTextColor.copy(alpha = 0.8f),
-                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                showCatalog = false
-                                                showReaderChrome = false
-                                                pagerState?.let { state ->
-                                                    readerScope.launch {
-                                                        state.animateScrollToPage(chapter.startPageIndex)
-                                                    }
-                                                }
-                                            }
-                                            .padding(horizontal = 20.dp, vertical = 14.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
+            if (!quiet && pages.isNotEmpty()) ReaderReveal(book, pageColor)
             // 分页完成前持续显示加载/失败覆盖层，避免露出空白正文
             if (pages.isEmpty()) {
                 if (chapterContent == null && chapterLoadAttempted) {
-                    ReaderFailedOverlay(
+                    ReaderEntry(
                         book = book,
                         message = failedText,
                         onBack = navigateBack,
@@ -1024,7 +985,7 @@ internal fun ReaderScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    ReaderLoadingOverlay(
+                    ReaderEntry(
                         book = book,
                         message = loadingText,
                         onBack = navigateBack,
@@ -1036,179 +997,6 @@ internal fun ReaderScreen(
             }
         }
         }
-    }
-}
-
-@Composable
-private fun ReaderBottomMenu(
-    nightMode: Boolean,
-    fontSize: Int,
-    lineSpacing: Int,
-    currentProgress: Float,
-    onNightModeToggle: () -> Unit,
-    onFontSizeChange: (Int) -> Unit,
-    onLineSpacingChange: (Int) -> Unit,
-    onProgressClick: () -> Unit,
-    onCatalogClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 12.dp),
-        shape = MaterialTheme.shapes.large,
-        color = appColors().warmWhite.copy(alpha = 0.86f),
-        tonalElevation = 0.dp,
-        shadowElevation = 8.dp,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.72f))
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                MenuIconButton(
-                    icon = Icons.AutoMirrored.Outlined.List,
-                    label = "目录",
-                    onClick = onCatalogClick
-                )
-                MenuIconButton(
-                    icon = if (nightMode) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-                    label = if (nightMode) "日间" else "夜间",
-                    onClick = onNightModeToggle
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    IconButton(
-                        onClick = { onFontSizeChange(fontSize - 2) },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Text(
-                            text = "A",
-                            fontSize = 12.sp,
-                            color = appColors().cocoa.copy(alpha = 0.8f),
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Text(
-                        text = "$fontSize",
-                        fontSize = 13.sp,
-                        color = appColors().cocoa,
-                        modifier = Modifier.width(26.dp),
-                        textAlign = TextAlign.Center
-                    )
-                    IconButton(
-                        onClick = { onFontSizeChange(fontSize + 2) },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Text(
-                            text = "A",
-                            fontSize = 17.sp,
-                            color = appColors().cocoa.copy(alpha = 0.8f),
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    IconButton(
-                        onClick = { onLineSpacingChange(lineSpacing - 2) },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Text("↕", fontSize = 12.sp, color = appColors().cocoa.copy(alpha = 0.8f))
-                    }
-                    Text(
-                        text = "$lineSpacing",
-                        fontSize = 12.sp,
-                        color = appColors().cocoa,
-                        modifier = Modifier.width(26.dp),
-                        textAlign = TextAlign.Center
-                    )
-                    IconButton(
-                        onClick = { onLineSpacingChange(lineSpacing + 2) },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Text("↕", fontSize = 16.sp, color = appColors().cocoa.copy(alpha = 0.8f))
-                    }
-                }
-                ReaderProgressMenuButton(
-                    currentProgress = currentProgress,
-                    onClick = onProgressClick
-                )
-            }
-
-            Slider(
-                value = currentProgress,
-                onValueChange = { /* 进度由翻页驱动，这里仅展示 */ },
-                modifier = Modifier.fillMaxWidth(),
-                colors = SliderDefaults.colors(
-                    thumbColor = appColors().roseBeige,
-                    activeTrackColor = appColors().roseBeige,
-                    inactiveTrackColor = appColors().almond
-                )
-            )
-        }
-    }
-}
-
-@Composable
-private fun ReaderProgressMenuButton(
-    currentProgress: Float,
-    onClick: () -> Unit
-) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(1.dp),
-        modifier = Modifier
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
-    ) {
-        Text(
-            text = String.format(Locale.US, "%.1f%%", (currentProgress * 100f).coerceIn(0f, 100f)),
-            fontSize = 11.sp,
-            color = appColors().cocoa.copy(alpha = 0.75f),
-            maxLines = 1
-        )
-        Text(
-            text = "进度",
-            fontSize = 10.sp,
-            color = appColors().cocoa.copy(alpha = 0.7f),
-            maxLines = 1
-        )
-    }
-}
-
-@Composable
-private fun MenuIconButton(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit
-) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(1.dp),
-        modifier = Modifier.clickable(onClick = onClick)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            modifier = Modifier.size(22.dp),
-            tint = appColors().cocoa.copy(alpha = 0.75f)
-        )
-        Text(
-            text = label,
-            fontSize = 10.sp,
-            color = appColors().cocoa.copy(alpha = 0.7f),
-            maxLines = 1
-        )
     }
 }
 
@@ -1504,202 +1292,60 @@ internal fun shouldShowOfflineCapabilityPanel(label: String?): Boolean {
     return listOf("暂不支持", "暂不可", "不支持", "不可").none(value::contains)
 }
 
-@Composable
-private fun ReaderLoadingOverlay(
-    book: Book,
-    message: String,
-    onBack: () -> Unit,
-    readerBackground: Color,
-    readerTextColor: Color,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(readerBackground)
-    ) {
-        IconButton(
-            onClick = onBack,
-            modifier = Modifier.padding(12.dp)
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                contentDescription = "返回",
-                tint = readerTextColor
-            )
-        }
-
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            RealBookCover(
-                title = book.title,
-                author = book.author,
-                modifier = Modifier
-                    .width(120.dp)
-                    .height(170.dp)
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                text = book.title,
-                style = MaterialTheme.typography.titleLarge,
-                color = readerTextColor,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 32.dp)
-            )
-            Text(
-                text = book.author.ifBlank { "未知作者" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = readerTextColor.copy(alpha = 0.7f),
-                modifier = Modifier.padding(top = 8.dp, bottom = 36.dp)
-            )
-            CircularProgressIndicator(
-                color = appColors().roseBeige,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(36.dp)
-            )
-            Text(
-                text = "正在加载...",
-                style = MaterialTheme.typography.bodyMedium,
-                color = readerTextColor.copy(alpha = 0.7f),
-                modifier = Modifier.padding(top = 16.dp)
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                color = readerTextColor.copy(alpha = 0.5f),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 8.dp, start = 48.dp, end = 48.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun ReaderFailedOverlay(
-    book: Book,
-    message: String,
-    onBack: () -> Unit,
-    onRetry: () -> Unit,
-    readerBackground: Color,
-    readerTextColor: Color,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(readerBackground)
-    ) {
-        IconButton(
-            onClick = onBack,
-            modifier = Modifier.padding(12.dp)
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                contentDescription = "返回",
-                tint = readerTextColor
-            )
-        }
-
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            RealBookCover(
-                title = book.title,
-                author = book.author,
-                modifier = Modifier
-                    .width(120.dp)
-                    .height(170.dp)
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                text = book.title,
-                style = MaterialTheme.typography.titleLarge,
-                color = readerTextColor,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 32.dp)
-            )
-            Text(
-                text = book.author.ifBlank { "未知作者" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = readerTextColor.copy(alpha = 0.7f),
-                modifier = Modifier.padding(top = 8.dp, bottom = 32.dp)
-            )
-            Text(
-                text = "加载失败",
-                style = MaterialTheme.typography.titleMedium,
-                color = readerTextColor,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = readerTextColor.copy(alpha = 0.7f),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 8.dp, start = 48.dp, end = 48.dp, bottom = 24.dp)
-            )
-            Button(
-                onClick = onRetry,
-                colors = ButtonDefaults.buttonColors(containerColor = appColors().roseBeige),
-                shape = MaterialTheme.shapes.large
-            ) {
-                Text("重新加载", color = Color.White)
-            }
-        }
-    }
-}
-
 private val chapterTitlePattern = Regex(
     """^[\s　]*(?:第\s*[一二三四五六七八九十百千万零\d]+\s*(?:章|节|卷|集|回)[\s　:：]?\s*[^\n]*)$|^\s*(?:Chapter|CHAPTER)\s+\d+[\s　:：]?\s*[^\n]*$|^\s*\d+[\.．、\s][\s　]*[^\n]{0,40}$|^\s*[一二三四五六七八九十百千万零]+[\.．、\s][\s　]*[^\n]{0,40}$""",
     RegexOption.MULTILINE
 )
 
-internal fun splitIntoChapters(text: String, includeFrontMatter: Boolean = false): List<Pair<String, String>> {
-    val matches = chapterTitlePattern.findAll(text).toList()
-    if (matches.size < 2) return listOf("" to text)
+internal fun splitIntoChapters(text: String, includeFrontMatter: Boolean = false): List<Pair<String, String>> =
+    chapterSequence(text, includeFrontMatter).toList()
 
-    val chapters = mutableListOf<Pair<String, String>>()
-    // Keep legacy source page numbers stable. New personal files can include
-    // a prologue or dedication before the first numbered heading.
+/** Only two headings are needed to prove that the original chapter rule applies.
+ * Keep one matcher alive and emit each chapter at its closing boundary, so the
+ * first screen can be laid out before scanning the rest of a long novel. */
+private fun chapterSequence(text: String, includeFrontMatter: Boolean) = sequence {
+    val matcher = chapterTitlePattern.toPattern().matcher(text)
+    if (!matcher.find()) {
+        yield("" to text)
+        return@sequence
+    }
+    var start = matcher.start()
+    var end = matcher.end()
+    if (!matcher.find()) {
+        yield("" to text)
+        return@sequence
+    }
     if (includeFrontMatter) {
-        val intro = text.substring(0, matches.first().range.first).trim()
-        if (intro.isNotEmpty()) chapters += "卷首" to intro
+        val intro = text.substring(0, start).trim()
+        if (intro.isNotEmpty()) yield("卷首" to intro)
     }
-    matches.forEachIndexed { index, match ->
-        val start = match.range.first
-        val end = if (index < matches.size - 1) matches[index + 1].range.first else text.length
-        val title = match.value.trim()
-        val content = text.substring(start, end).trim()
-        if (content.isNotBlank()) chapters += title to content
-    }
-    return chapters
+    do {
+        val next = matcher.start()
+        val chunk = text.substring(start, next).trim()
+        if (chunk.isNotEmpty()) yield(text.substring(start, end).trim() to chunk)
+        start = next
+        end = matcher.end()
+    } while (matcher.find())
+    val last = text.substring(start).trim()
+    if (last.isNotEmpty()) yield(text.substring(start, end).trim() to last)
 }
 
+private val paragraphBreak = Regex("\n{2,}")
 private const val readerMeasurementChunkMaxChars = 10_000
 
-private fun paginateParagraphs(
+private suspend fun paginateParagraphs(
     text: String,
     style: TextStyle,
     textMeasurer: TextMeasurer,
     maxWidth: Int,
-    maxHeight: Int
-): List<String> {
+    maxHeight: Int,
+    onPage: suspend (String) -> Unit
+) {
     val normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim()
-    if (normalized.isBlank()) return emptyList()
+    if (normalized.isBlank()) return
 
     val safeMaxHeight = (maxHeight * 0.94f).toInt().coerceAtLeast(1)
-    val paragraphs = normalized.split(Regex("\n{2,}"))
-    val pages = mutableListOf<String>()
+    val paragraphs = paragraphBreak.splitToSequence(normalized)
     val current = StringBuilder()
 
     fun measure(content: String): Int {
@@ -1710,19 +1356,30 @@ private fun paginateParagraphs(
         ).size.height.coerceAtLeast(0)
     }
 
-    fun flush() {
+    suspend fun appendPage(page: String) {
+        if (page.isBlank()) return
+        onPage(page)
+    }
+    suspend fun flush() {
         val page = current.toString().trim()
-        if (page.isNotBlank()) pages += page
+        appendPage(page)
         current.clear()
     }
 
-    fun splitLongParagraph(paragraph: String) {
+    suspend fun splitLongParagraph(paragraph: String) {
         splitReaderTextIntoCharacterBoundedChunks(paragraph, maxChars = readerMeasurementChunkMaxChars).forEach { measurementChunk ->
             var start = 0
+            var estimate = 320
             while (start < measurementChunk.length) {
+                currentCoroutineContext().ensureActive()
                 var low = start + 1
-                var high = measurementChunk.length
-                var bestEnd = low
+                var high = minOf(measurementChunk.length,start + estimate)
+                // Bound typical layouts by a page, even for a chapter without line breaks.
+                while (high < measurementChunk.length && measure(measurementChunk.substring(start,high)) <= safeMaxHeight) {
+                    low = high + 1
+                    high = minOf(measurementChunk.length, start + (high - start) * 2)
+                }
+                var bestEnd = maxOf(start + 1,low - 1)
                 while (low <= high) {
                     val mid = (low + high) / 2
                     val chunk = measurementChunk.substring(start, mid)
@@ -1734,8 +1391,13 @@ private fun paginateParagraphs(
                     }
                 }
                 if (bestEnd <= start) bestEnd = (start + 1).coerceAtMost(measurementChunk.length)
+                if (bestEnd < measurementChunk.length && measurementChunk[bestEnd].isLowSurrogate() &&
+                    measurementChunk[bestEnd-1].isHighSurrogate()) {
+                    bestEnd += if (bestEnd - start == 1) 1 else -1
+                }
+                estimate = ((bestEnd-start)*5/4).coerceAtLeast(32)
                 val chunk = measurementChunk.substring(start, bestEnd).trim()
-                if (chunk.isNotBlank()) pages += chunk
+                appendPage(chunk)
                 start = bestEnd
             }
         }
@@ -1770,7 +1432,6 @@ private fun paginateParagraphs(
     }
 
     if (current.isNotBlank()) flush()
-    return pages
 }
 
 /**
@@ -1784,41 +1445,56 @@ internal fun splitReaderTextIntoCharacterBoundedChunks(text: String, maxChars: I
     return buildList {
         var start = 0
         while (start < text.length) {
-            val end = (start + maxChars).coerceAtMost(text.length)
+            var end = (start + minOf(maxChars,text.length-start))
+            if (end < text.length && end-start > 1 && text[end].isLowSurrogate() && text[end-1].isHighSurrogate()) end--
             add(text.substring(start, end))
             start = end
         }
     }
 }
 
-internal fun paginateReaderText(
+internal suspend fun paginateReaderText(
     text: String,
     style: TextStyle,
     textMeasurer: TextMeasurer,
     maxWidth: Int,
     maxHeight: Int,
-    includeFrontMatter: Boolean = false
+    includeFrontMatter: Boolean = false,
+    previewFrom: Int? = null,
+    resumeOffset: Int? = null,
+    onPreview: suspend (PaginationResult) -> Unit = {}
 ): PaginationResult {
     val normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim()
     if (normalized.isBlank()) return PaginationResult(pages = emptyList())
     if (maxWidth <= 0 || maxHeight <= 0) return PaginationResult(pages = emptyList())
 
-    val chapters = splitIntoChapters(normalized, includeFrontMatter)
+    val chapters = chapterSequence(normalized, includeFrontMatter)
     val allPages = mutableListOf<String>()
     val chapterInfos = mutableListOf<ReaderChapter>()
+    val pageStarts = mutableListOf<Int>()
+    var visibleUnits = 0
+    var nextPreview = (if (resumeOffset == null) previewFrom ?: 0 else 0).coerceIn(0,Int.MAX_VALUE-8) + 8
     chapters.forEach { (title, content) ->
+        currentCoroutineContext().ensureActive()
         val startIndex = allPages.size
-        val chapterPages = paginateParagraphs(content, style, textMeasurer, maxWidth, maxHeight)
-        if (chapterPages.isNotEmpty()) {
-            allPages += chapterPages
-            chapterInfos += ReaderChapter(title = title, startPageIndex = startIndex)
+        paginateParagraphs(content, style, textMeasurer, maxWidth, maxHeight) { page ->
+            currentCoroutineContext().ensureActive()
+            if (startIndex == allPages.size) chapterInfos += ReaderChapter(title, startIndex)
+            pageStarts.add(visibleUnits)
+            visibleUnits += page.count { !it.isWhitespace() }
+            allPages += page
+            if (previewFrom != null && allPages.size >= nextPreview && visibleUnits > (resumeOffset ?: -1)) {
+                onPreview(PaginationResult(allPages.toList(),chapterInfos.toList(),pageStarts.toIntArray()))
+                nextPreview = allPages.size + (allPages.size / 2).coerceIn(36,1024)
+            }
         }
     }
     // 兜底过滤掉任何 trim 后为空的页面，避免 HorizontalPager 出现空白页
     val finalPages = allPages.map { it.trim() }.filter { it.isNotBlank() }.ifEmpty { listOf(normalized) }
     return PaginationResult(
         pages = finalPages,
-        chapters = chapterInfos
+        chapters = chapterInfos,
+        starts = if (pageStarts.isEmpty()) intArrayOf(0) else pageStarts.toIntArray()
     )
 }
 
@@ -1826,24 +1502,33 @@ data class ReaderChapter(val title: String, val startPageIndex: Int)
 
 data class PaginationResult(
     val pages: List<String> = emptyList(),
-    val chapters: List<ReaderChapter> = emptyList()
+    val chapters: List<ReaderChapter> = emptyList(),
+    val starts: IntArray = IntArray(0)
 )
+
+internal fun pageAtOffset(starts:IntArray,offset:Int?,fallback:Int):Int {
+    if (starts.isEmpty()) return 0
+    if (offset == null || offset < 0) return fallback.coerceIn(starts.indices)
+    val index = starts.binarySearch(offset)
+    return if (index >= 0) index else (-index-2).coerceIn(starts.indices)
+}
 
 private data class PageCacheKey(
     val bookId: String,
     val textHash: Int,
     val fontSize: Int,
     val lineSpacing: Int,
-    val pageWidthPx: Int,
-    val pageHeightPx: Int
+    val viewport: ReaderViewport
 )
 
-private data class CachedReaderPages(
-    val pages: List<String>,
-    val chapters: List<ReaderChapter>
+internal data class ReaderViewport(
+    val widthPx: Int,
+    val heightPx: Int,
+    val density: Float,
+    val fontScale: Float
 )
 
-private val readerPageCache = LinkedHashMap<PageCacheKey, CachedReaderPages>(16, 0.75f, true)
+private val readerPageCache = LinkedHashMap<PageCacheKey, PaginationResult>(16, 0.75f, true)
 
 internal fun readerProgress(
     pagesSize: Int,

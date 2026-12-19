@@ -6,13 +6,16 @@ import android.util.Log
 import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import com.lovelyreader.ui.video.isSafeDramaPosterUrl
-import com.lovelyreader.ui.video.DramaPoster
+import com.lovelyreader.ui.CinemaArtwork
 import android.util.LruCache
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -47,14 +50,20 @@ fun RankingPoster(
     val assetPath = url?.takeIf { it.startsWith("asset://") }?.removePrefix("asset://")
     if (assetPath == null) {
         val remote = url?.takeIf { isSafeRankingRemotePoster(it) }
+        if (remote == null) {
+            CinemaArtwork(title,modifier,hero=false)
+            return
+        }
         val context = LocalContext.current
-        val bitmap = produceState<Bitmap?>(initialValue = null, remote) {
-            value = remote?.let { imageUrl ->
-                withContext(Dispatchers.IO) { loadRankingRemotePoster(context, imageUrl) }
+        val bitmap = key(remote) {
+            produceState<Bitmap?>(initialValue = rankingPosterCache.get(remote)) {
+                if (value == null) {
+                    value = withContext(Dispatchers.IO) { loadRankingRemotePoster(context, remote) }
+                }
             }
         }.value
         if (bitmap == null) {
-            DramaPoster(url = null, title = title, modifier = modifier, contentScale = contentScale)
+            CinemaArtwork(title,modifier,hero=false)
         } else {
             Image(
                 bitmap = bitmap.asImageBitmap(),
@@ -66,15 +75,13 @@ fun RankingPoster(
         return
     }
     val context = LocalContext.current
-    val bitmap = produceState<Bitmap?>(initialValue = null, assetPath) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                context.assets.open(assetPath).use { stream -> BitmapFactory.decodeStream(stream) }
-            }.getOrNull()
+    val bitmap = key(assetPath) {
+        produceState<Bitmap?>(initialValue = rankingPosterCache.get(url)) {
+            if (value == null) value = bundledPoster(context, url)
         }
     }.value
     if (bitmap == null) {
-        DramaPoster(url = null, title = title, modifier = modifier, contentScale = contentScale)
+        CinemaArtwork(title,modifier,hero=false)
     } else {
         Image(
             bitmap = bitmap.asImageBitmap(),
@@ -197,9 +204,9 @@ private fun readRankingPosterBytes(stream: java.io.InputStream): ByteArray? {
 private fun decodeRankingPoster(bytes: ByteArray): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val sample = rankingPosterSampleSize(bounds.outWidth, bounds.outHeight) ?: return null
     val options = BitmapFactory.Options().apply {
-        inSampleSize = rankingPosterSampleSize(bounds.outWidth, bounds.outHeight)
+        inSampleSize = sample
         inPreferredConfig = Bitmap.Config.RGB_565
     }
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
@@ -243,13 +250,25 @@ private fun writeDiskPoster(context: Context, url: String, bitmap: Bitmap) {
     }
 }
 
-private fun rankingPosterSampleSize(width: Int, height: Int): Int {
+// Use source bounds before allocating pixels, even for local artwork. A single
+// full-resolution poster can otherwise exceed the whole 12 MiB cache.
+internal fun rankingPosterSampleSize(width: Int, height: Int): Int? {
+    if (width <= 0 || height <= 0) return null
     var sample = 1
-    while (width / sample > POSTER_MAX_WIDTH_PX || height / sample > POSTER_MAX_HEIGHT_PX) {
-        sample = (sample * 2).coerceAtMost(128)
-        if (sample == 128) break
+    while (width > POSTER_MAX_WIDTH_PX * sample || height > POSTER_MAX_HEIGHT_PX * sample) {
+        if (sample == 128) return null
+        sample *= 2
     }
     return sample
+}
+
+private fun decodeBundledPoster(context: Context, path: String): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.assets.open(path).use { BitmapFactory.decodeStream(it, null, bounds) }
+    val sample = rankingPosterSampleSize(bounds.outWidth, bounds.outHeight) ?: return null
+    // Keep the colour depth and transparency of local artwork.
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    return context.assets.open(path).use { BitmapFactory.decodeStream(it, null, options) }
 }
 
 private const val RANKING_POSTER_TAG = "RankingPoster"
@@ -263,6 +282,22 @@ private const val POSTER_DISK_CACHE_DIR = "ranking-posters"
 private const val MAX_DISK_POSTER_BYTES = 512L * 1024L
 private const val MAX_DISK_POSTER_TOTAL_BYTES = 32L * 1024L * 1024L
 private const val POSTER_USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile LovelyReader/0.9"
+private val assetDecodeLock = Mutex()
+
+internal suspend fun bundledPoster(context: android.content.Context, url: String): Bitmap? {
+    if (!url.startsWith("asset://")) return null
+    return withContext(Dispatchers.IO) {
+        assetDecodeLock.withLock {
+            rankingPosterCache.get(url) ?: runCatching {
+                decodeBundledPoster(context, url.removePrefix("asset://"))
+            }.getOrNull()?.also {
+                it.prepareToDraw()
+                rankingPosterCache.put(url, it)
+            }
+        }
+    }
+}
+
 private val rankingPosterLoadSlots = Semaphore(permits = 3)
 private val rankingPosterCache = object : LruCache<String, Bitmap>(12 * 1024) {
     override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)

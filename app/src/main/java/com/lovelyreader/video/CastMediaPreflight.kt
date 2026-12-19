@@ -22,7 +22,13 @@ class CastMediaPreflight(
 ) {
     suspend fun check(target: CastMediaTarget?): CastPreflightResult {
         if (target == null) return CastPreflightResult.Unavailable
-        val response = runCatching { probe.probe(target) }.getOrNull() ?: return CastPreflightResult.Unavailable
+        val response = try {
+            probe.probe(target)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return CastPreflightResult.Unavailable
+        }
         return if (response.statusCode in 200..299) CastPreflightResult.Ready else CastPreflightResult.Unavailable
     }
 }

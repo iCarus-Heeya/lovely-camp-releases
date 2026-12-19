@@ -492,7 +492,7 @@ class AndroidDownloadManagerGateway(context: Context) : DownloadGateway {
     private val downloadManager = appContext.getSystemService(DownloadManager::class.java)
 
     override fun download(url: String): DownloadResult = runCatching {
-        val fileName = "drama-${url.hashCode().toUInt().toString(16)}.mp4"
+        val fileName = "drama-${java.util.UUID.randomUUID()}.mp4"
         val request = DownloadManager.Request(Uri.parse(url))
             .setTitle("追剧下载")
             .setDescription("正在下载选中的剧集")
@@ -501,7 +501,44 @@ class AndroidDownloadManagerGateway(context: Context) : DownloadGateway {
             .setAllowedOverMetered(true)
             .setAllowedOverRoaming(false)
             .setDestinationInExternalFilesDir(appContext, Environment.DIRECTORY_MOVIES, fileName)
-        downloadManager.enqueue(request)
-        DownloadResult.Accepted
+        DownloadResult.Accepted(downloadManager.enqueue(request))
     }.getOrDefault(DownloadResult.Rejected)
+
+    /** Android exposes this app's own requests. Legacy entries have no system ID. */
+    suspend fun inspect(tasks: List<VideoDownloadTask>): List<VideoDownloadTask> = withContext(Dispatchers.IO) {
+        if (tasks.isEmpty()) return@withContext tasks
+        val hashes = tasks.mapTo(hashSetOf()) { it.directUrlHash }
+        val byId = tasks.mapNotNull { it.systemDownloadId }.toSet()
+        val found = mutableListOf<DownloadObservation>()
+        val query = DownloadManager.Query()
+        if (tasks.all { it.systemDownloadId != null }) query.setFilterById(*byId.toLongArray())
+        val results = downloadManager.query(query) ?: error("系统下载服务未响应")
+        results.use { cursor ->
+            fun number(key: String) = cursor.getLong(cursor.getColumnIndexOrThrow(key))
+            while (cursor.moveToNext()) {
+                val id = number(DownloadManager.COLUMN_ID)
+                val raw = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_URI)) ?: continue
+                val hash = videoDownloadHash(raw)
+                if (hash !in hashes) continue
+                val status = number(DownloadManager.COLUMN_STATUS).toInt()
+                val uri = if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    downloadManager.getUriForDownloadedFile(id)?.takeIf {
+                        runCatching { downloadManager.openDownloadedFile(id).use { fd -> fd.statSize != 0L } }.getOrDefault(false)
+                    }?.toString()
+                } else null
+                val state = when(status) {
+                    DownloadManager.STATUS_SUCCESSFUL -> if (uri != null) VideoDownloadStatus.COMPLETED else VideoDownloadStatus.FAILED
+                    DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED -> VideoDownloadStatus.QUEUED
+                    DownloadManager.STATUS_RUNNING -> VideoDownloadStatus.DOWNLOADING
+                    else -> VideoDownloadStatus.FAILED
+                }
+                val total = number(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val bytes = number(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val progress = if (total > 0 && state == VideoDownloadStatus.DOWNLOADING)
+                    (100.0 * bytes / total).toInt().coerceIn(0,99) else null
+                found += DownloadObservation(id,hash,state,uri,progress)
+            }
+        }
+        reconcileDownloads(tasks, found)
+    }
 }

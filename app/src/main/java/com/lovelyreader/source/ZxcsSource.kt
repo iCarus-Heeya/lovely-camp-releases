@@ -30,15 +30,15 @@ class ZxcsSource(
     )
 
     private val safety = SourceSafety(baseUrl = baseUrl)
-    private val searchableUrls = listOf(
+    internal val searchableUrls = listOf(
         "$baseUrl/",
         "$baseUrl/rank/topdownload",
-        "$baseUrl/rank/postdate",
+        "$baseUrl/rank/toppraise",
         "$baseUrl?page=2"
     )
     private val downloadHosts = setOf("download.zxcs.zip")
 
-    override suspend fun search(query: String): List<SearchResult> = searchWithProgress(query) {}
+    override suspend fun search(query: String): List<SearchResult> = availableMatches(query)
 
     override suspend fun searchWithProgress(
         query: String, onMatches: (List<SearchResult>) -> Unit
@@ -65,14 +65,10 @@ class ZxcsSource(
     ): ChapterContent? {
         val allowedUrl = safety.requireAllowed(chapterUrl)
         val html = http.get(allowedUrl, safety)
-        val option = parseDownloadOptions(html).firstOrNull { it.allowed } ?: return null
-        return ChapterContent(
-            title = parseBookTitleAuthor(html).first.ifBlank { "全文TXT" },
-            url = option.url,
-            content = http.getWithProgress(option.url, referer = allowedUrl, onProgress = onProgress).trim()
-                .takeIf(SourceContentGuard::isReadableNovelText)
-                ?: return null
-        )
+        val title = parseBookTitleAuthor(html).first.ifBlank { "全文TXT" }
+        return readTxtMirrors(title,parseDownloadOptions(html)) { url ->
+            http.getWithProgress(url,referer=allowedUrl,onProgress=onProgress)
+        }
     }
 
     override suspend fun getDownloadOptions(bookUrl: String): List<DownloadOption> {
@@ -87,10 +83,11 @@ class ZxcsSource(
     override fun isSafeReadUrl(bookUrl: String): Boolean = safety.isAllowed(bookUrl)
 
     override suspend fun ranking(period: RankingPeriod): List<SearchResult> {
-        return parseListPage(http.get(rankingUrl(period), safety)).take(30)
+        val url = rankingUrl(period) ?: return emptyList()
+        return parseListPage(http.get(url, safety)).take(30)
     }
 
-    override suspend fun homepageFeatured(): CategoryBrowseResult = safeCategoryBrowse(10_000) {
+    override suspend fun homepageFeatured(): CategoryBrowseResult = safeCategoryBrowse(32_000) {
         parseHomepagePage(discoveryHttp.get("$baseUrl/", safety))
     }
 
@@ -98,17 +95,17 @@ class ZxcsSource(
         if (category != "全部") return CategoryBrowseResult.Unsupported
         if (page != 1) return CategoryBrowseResult.Success(emptyList(), hasMore = false)
         val url = "$baseUrl/"
-        return safeCategoryBrowse(8_000) {
+        return safeCategoryBrowse(32_000) {
             parseHomepagePage(discoveryHttp.get(url, safety))
         }
     }
 
     fun discoveryTimeoutConfiguration(): HttpTimeoutConfiguration = discoveryHttp.timeoutConfiguration()
 
-    fun rankingUrl(period: RankingPeriod): String {
+    fun rankingUrl(period: RankingPeriod): String? {
         return when (period) {
             RankingPeriod.MONTH -> "$baseUrl/rank/topdownload"
-            RankingPeriod.YEAR -> "$baseUrl/rank/postdate"
+            RankingPeriod.YEAR -> null
             RankingPeriod.TOTAL -> "$baseUrl/rank/topdownload"
         }
     }

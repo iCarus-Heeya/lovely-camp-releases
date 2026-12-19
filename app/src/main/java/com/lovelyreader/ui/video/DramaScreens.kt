@@ -18,20 +18,27 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.Refresh
+import com.lovelyreader.ui.campScene
+import com.lovelyreader.ui.campClick
+import com.lovelyreader.ui.LocalStill
 import com.lovelyreader.ui.Gold
 import com.lovelyreader.ui.Cinema
+import com.lovelyreader.ui.CampSheet
+import com.lovelyreader.ui.Cloud
+import com.lovelyreader.ui.Mist
+import com.lovelyreader.ui.Capsule
 import com.lovelyreader.ui.Orb
 import com.lovelyreader.ui.Word
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.mediarouter.app.MediaRouteButton
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.semantics.stateDescription
+import kotlin.math.roundToLong
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -182,6 +189,8 @@ internal fun DramaScreen(
     val episodes by viewModel.sourceEpisodes.collectAsState()
     val selectedEpisodeIds by viewModel.selectedEpisodeIds.collectAsState()
     val downloads by viewModel.downloadTasks.collectAsState()
+    val queueMessage by viewModel.queueMessage.collectAsState()
+    val submitting by viewModel.submitting.collectAsState()
     val playback by viewModel.playback.collectAsState()
     val recentViewingHistory by viewModel.recentViewingHistory.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
@@ -205,9 +214,16 @@ internal fun DramaScreen(
     var showDiagnostics by remember { mutableStateOf(false) }
     val homeListState = rememberLazyListState()
     val rankingListState = rememberLazyListState()
+    var resumeEntry by remember { mutableStateOf(startPage == DramaPage.Player) }
+    val detailState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    fun leavePlayer() {
+        val destination = playerReturnPage(resumeEntry, detail.detail != null)
+        viewModel.closePlayback()
+        goUp(destination)
+    }
     BackHandler(enabled = page != DramaPage.Home) {
-        if (page == DramaPage.Player) viewModel.closePlayback()
-        goUp(dramaBackDestination(page, detailOrigin) ?: DramaPage.Home)
+        if (page == DramaPage.Player) leavePlayer()
+        else goUp(dramaBackDestination(page, detailOrigin) ?: DramaPage.Home)
     }
     // Android Back must not finish the Activity while the user is at the
     // drama root. The shared experience switch is the previous surface, so
@@ -231,6 +247,13 @@ internal fun DramaScreen(
         }
     }
 
+    val sceneLevel = when (page) {
+        DramaPage.Home -> if (rankingSearchOrigin) 2 else 0
+        DramaPage.Detail -> 3
+        DramaPage.Rankings, DramaPage.Downloads -> 1
+        DramaPage.Player -> 4
+    }
+    val target = modifier.campScene(page, sceneLevel, enabled=page!=DramaPage.Player && page!=DramaPage.Downloads, fullPage=true)
     when (page) {
         DramaPage.Home -> StarFilmFinder(
             rootStatus = rootStatus,
@@ -241,6 +264,7 @@ internal fun DramaScreen(
             onBack = ::leaveFinder,
             onClearSearchHistory = viewModel::clearSearchHistory,
             onResumeRecent = { recent ->
+                resumeEntry = true
                 viewModel.resumeViewing(recent)
                 page = DramaPage.Player
             },
@@ -250,6 +274,7 @@ internal fun DramaScreen(
             },
             onRetrySearch = viewModel::retrySearch,
             onOpenTitle = {
+                detailState.removeState("detail")
                 viewModel.openTitle(it)
                 detailOrigin = DramaPage.Home
                 page = DramaPage.Detail
@@ -264,10 +289,13 @@ internal fun DramaScreen(
             },
             onShowDiagnostics = { showDiagnostics = true },
             listState = homeListState,
-            modifier = modifier
+            modifier = target
         )
-        DramaPage.Detail -> DramaDetailCompactScreen(
-            detailTitle = detail.detail?.title,
+        DramaPage.Detail -> detailState.SaveableStateProvider("detail") {
+            DramaDetailCompactScreen(
+            detailTitle = detail.detail?.title ?: viewModel.openingTitle,
+            confirmed = detail.detail != null,
+            history = recentViewingHistory,
             detailMessage = detail.message,
             isLoading = detail.isLoading,
             detailCanRetry = detail.canRetry,
@@ -282,14 +310,17 @@ internal fun DramaScreen(
             onSelectSource = viewModel::selectSource,
             onToggleEpisode = viewModel::toggleEpisode,
             onPlayEpisode = {
+                resumeEntry = false
                 viewModel.openEpisode(it)
                 page = DramaPage.Player
             },
             onEnqueueSelected = viewModel::enqueueSelectedEpisodes,
+            submitting = submitting,
             isWatched = detail.detail?.title?.let { title -> watchlist.any { it.id == com.lovelyreader.video.videoWatchTitleKey(title) } } == true,
             onToggleWatch = viewModel::toggleWatchTitle,
-            modifier = modifier
+            modifier = target
         )
+        }
         DramaPage.Rankings -> RankingScreen(
             state = rankingState,
             onBack = { goUp(DramaPage.Home) },
@@ -306,13 +337,14 @@ internal fun DramaScreen(
                 onRankingSearch(intent)
             },
             listState = rankingListState,
-            modifier = modifier
+            modifier = target
         )
         DramaPage.Downloads -> DownloadQueueStyledScreen(
             tasks = downloads,
+            message = queueMessage, submitting = submitting, retry = viewModel::retryDownload,
             onBack = { goUp(DramaPage.Home) },
             onRefresh = viewModel::refreshDownloads,
-            modifier = modifier
+            modifier = target
         )
         DramaPage.Player -> DramaPlayerScreen(
             playback = playback,
@@ -324,11 +356,8 @@ internal fun DramaScreen(
             onRetryPlayback = viewModel::retryPlayback,
             hasAlternativeSource = viewModel.hasAlternativePlaybackSource(),
             onSwitchSource = viewModel::tryNextPlaybackSource,
-            onBack = {
-                viewModel.closePlayback()
-                page = DramaPage.Detail
-            },
-            modifier = modifier,
+            onBack = ::leavePlayer,
+            modifier = target,
             onPlaybackPositionChanged = viewModel::recordPlaybackPosition
         )
     }
@@ -344,6 +373,9 @@ fun DramaExperience(
     onHomeBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) = DramaScreen(viewModel = viewModel, diagnosticsProvider = diagnosticsProvider, onHomeBack = onHomeBack, modifier = modifier)
+
+internal fun playerReturnPage(resumeEntry: Boolean, hasDetail: Boolean): DramaPage =
+    if (resumeEntry && !hasDetail) DramaPage.Home else DramaPage.Detail
 
 internal enum class DramaPage { Home, Rankings, Detail, Downloads, Player }
 
@@ -390,7 +422,7 @@ fun DramaHomeScreen(
             Button(onClick = { onSearch(editableQuery) }, enabled = !search.isLoading, modifier = Modifier.padding(top = 8.dp)) { Text("搜索") }
         }
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (search.isLoading) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            if (search.isLoading && !LocalStill.current) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
             Text(search.message, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
             if (search.canRetry) OutlinedButton(onClick = onRetrySearch, enabled = !search.isLoading) { Text("重试") }
         }
@@ -421,32 +453,21 @@ private fun VideoDiagnosticsDialog(
     val versionCode = PackageInfoCompat.getLongVersionCode(packageInfo)
     val versionLabel = videoDiagnosticsVersionLabel(versionName, versionCode)
     val copiedText = videoDiagnosticsClipboardText(versionName, versionCode, diagnostics)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text("片源调试")
-                Text(versionLabel, style = MaterialTheme.typography.bodySmall)
+    CampSheet("片源诊断",true,onDismiss) {
+        Word(versionLabel,14,Gold,lines=3)
+        Word("诊断含网络与 DNS 信息，已省略网址路径和参数。",14,Mist,lines=4)
+        LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            items(diagnostics) { event ->
+                Word(event.displayText,14,Cloud,lines=Int.MAX_VALUE)
             }
-        },
-        text = {
-            LazyColumn {
-                item { Text("复制内容包含网络与 DNS 信息；网址不含路径和参数。") }
-                item { Spacer(Modifier.height(8.dp)) }
-                items(diagnostics) { event ->
-                    Text(event.displayText, style = MaterialTheme.typography.bodySmall)
-                }
-                if (diagnostics.isEmpty()) item { Text("尚未记录片源请求。请先搜索一次后再打开此处。") }
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("片源调试", copiedText))
-            }) { Text("复制诊断") }
-        },
-        dismissButton = { OutlinedButton(onClick = onDismiss) { Text("关闭") } }
-    )
+            if (diagnostics.isEmpty()) item { Word("搜索或播放后，可在这里查看请求记录。",15,Cloud,lines=4) }
+        }
+        Capsule("复制诊断",Gold,Cinema,modifier=Modifier.fillMaxWidth()) {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("片源调试", copiedText))
+            onDismiss()
+        }
+    }
 }
 
 @Composable
@@ -471,7 +492,7 @@ fun DramaDetailScreen(
         OutlinedButton(onClick = onBack) { Text("返回") }
         Text(detailTitle?.name ?: "剧集详情", style = MaterialTheme.typography.headlineSmall)
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (isLoading) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            if (isLoading && !LocalStill.current) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
             Text(if (isLoading) "加载中…" else detailMessage, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
             if (detailCanRetry && onRetry != null) OutlinedButton(onClick = onRetry, enabled = !isLoading) { Text("重试") }
         }
@@ -638,6 +659,21 @@ fun DramaPlayerScreen(
     var dlnaRenderers by remember(playbackUrl) { mutableStateOf<List<DlnaRenderer>>(emptyList()) }
     var dlnaMessage by remember(playbackUrl) { mutableStateOf("") }
     var showDlnaPicker by remember(playbackUrl) { mutableStateOf(false) }
+    var lookingForTv by remember(playbackUrl) { mutableStateOf(false) }
+    var searchRound by remember(playbackUrl) { mutableStateOf(0) }
+    DisposableEffect(showDlnaPicker,playbackUrl,searchRound) {
+        val discovery = if (showDlnaPicker) {
+            lookingForTv = true
+            dlnaRenderers = emptyList()
+            dlnaMessage = "正在搜索同一无线网络下支持投屏的电视…"
+            dlnaController.discover { devices, message ->
+                lookingForTv = false
+                dlnaRenderers = devices
+                dlnaMessage = message
+            }
+        } else null
+        onDispose { discovery?.cancel() }
+    }
     var lightsOut by remember { mutableStateOf(false) }
     val cinemaScroll = rememberScrollState()
     BackHandler(enabled=lightsOut) { lightsOut=false }
@@ -650,6 +686,7 @@ fun DramaPlayerScreen(
             }
         }
     }
+    var chosenSpeed by remember(player) { mutableStateOf(player?.playbackParameters?.speed ?: 1f) }
     val latestPlayer by rememberUpdatedState(player)
     val latestInitialPositionMs by rememberUpdatedState(initialPositionMs)
     val latestCastingToTv by rememberUpdatedState(castingToTv)
@@ -858,18 +895,18 @@ fun DramaPlayerScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
+                .heightIn(min=56.dp)
                 .background(if(lightsOut) Color.Black else Cinema)
                 .padding(horizontal = 18.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
         ) {
-            Orb(Icons.AutoMirrored.Outlined.ArrowBack,"返回选集",Gold,closePlayer)
+            Orb(Icons.AutoMirrored.Outlined.ArrowBack,"返回",Gold,closePlayer)
             Text(
-                dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label),
+                dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label ?: playback.restoringEpisode),
                 modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleMedium.copy(fontSize=15.sp,lineHeight=19.sp),
                 color = Color.White,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
@@ -924,7 +961,7 @@ fun DramaPlayerScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }
                         ) {
-                            Icon(Icons.Outlined.Cast, contentDescription = null, tint = Color(0xFFEAA18F))
+                            Icon(Icons.Outlined.Cast, contentDescription = null, tint = Gold)
                             Text(dlnaRenderer?.friendlyName ?: "电视投屏", color = Color.White, style = MaterialTheme.typography.titleMedium)
                             Text(
                                 when {
@@ -939,8 +976,9 @@ fun DramaPlayerScreen(
                         }
                     }
                 }
-                playback.isLoading -> PlayerLoadingIndicator(playback.message)
+                playback.isLoading -> PlayerStandby(playback, playback.message)
                 usesSitePlayer && playbackUrl != null -> SitePlayerWebView(
+                    contextInfo = playback,
                     episodeUrl = playbackUrl,
                     onMediaDiscovered = { candidate -> discoveredMedia = candidate },
                     hasAlternativeSource = hasAlternativeSource,
@@ -952,6 +990,8 @@ fun DramaPlayerScreen(
                         player = player,
                         onFullscreen = { showNativeFullscreen = true },
                         onCheckpoint = { savePlaybackCheckpoint(null) },
+                        interactive = resumeApplied && !nativePlaybackError && !nativeBufferingTimedOut &&
+                            !(nativeBuffering && player.currentPosition < 1500L),
                         modifier = Modifier.fillMaxSize()
                     )
                     if (nativePlaybackError || nativeBufferingTimedOut) {
@@ -965,7 +1005,10 @@ fun DramaPlayerScreen(
                         }
                     } else if (nativeBuffering) {
                         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                        PlayerLoadingIndicator("正在加载视频…")
+                        if (!resumeApplied || player.currentPosition < 1500L) {
+                            PlayerStandby(playback, "正在缓冲视频…",
+                                lastWatchedMs = if (resumeApplied) 0L else initialPositionMs)
+                        } else PlayerLoadingIndicator("正在缓冲…")
                         }
                     }
                 }
@@ -982,7 +1025,25 @@ fun DramaPlayerScreen(
         if (!isPosterPreview && playback.episode != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),
                 verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                Word("放映厅",22,Gold,Modifier.weight(1f),brush=true)
+                // Keep the right-hand cluster fixed as playback resolves and when speed changes.
+                val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+                val width = LocalConfiguration.current.screenWidthDp
+                val headingSize = playerHeadingSize(width, scale)
+                if (headingSize >= 14) Word("放映厅",headingSize,Gold,Modifier.weight(1f),brush=true)
+                else Spacer(Modifier.weight(1f))
+                if (player != null && !castingToTv) {
+                    val label = chosenSpeed.toString().removeSuffix(".0")
+                    TextButton(
+                        onClick = {
+                            chosenSpeed = nextPlaybackSpeed(chosenSpeed)
+                            player.setPlaybackSpeed(chosenSpeed)
+                        },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                        modifier = Modifier.semantics { contentDescription = "切换倍速，当前 $label 倍" }
+                    ) {
+                        Word("$label×",15,Gold,Modifier.campScene(chosenSpeed, animateInitial=false),bold=true)
+                    }
+                }
                 if (episodes.isNotEmpty()) {
                     androidx.compose.material3.IconButton(onClick={adjacent.previous?.let(selectEpisode)},
                         enabled=adjacent.previous!=null && !stoppingDlna && !playback.isLoading) {
@@ -995,13 +1056,6 @@ fun DramaPlayerScreen(
                 }
                 androidx.compose.material3.IconButton(onClick = { showPlaybackHelp = true }) {
                     Icon(Icons.Outlined.HelpOutline, "播放帮助", tint=Gold)
-                }
-                if (player != null && !castingToTv) {
-                    var speed by remember(player) { mutableStateOf(1f) }
-                    TextButton(onClick={
-                        speed=when(speed){1f->1.25f;1.25f->1.5f;1.5f->2f;2f->.75f;else->1f}
-                        player.setPlaybackSpeed(speed)
-                    }) { Word("$speed×",15,Gold) }
                 }
             }
             if (localPlaybackMessage.isNotBlank()) {
@@ -1027,7 +1081,7 @@ fun DramaPlayerScreen(
                         Box(Modifier.widthIn(min=54.dp).height(49.dp).clip(RoundedCornerShape(13.dp))
                             .background(if(active)Gold else Color.White.copy(.09f))
                             .semantics {contentDescription=if(active) "正在播放 ${episode.label}" else "播放 ${episode.label}"}
-                            .clickable(enabled=!active && !stoppingDlna) {selectEpisode(episode)}.padding(horizontal=9.dp),
+                            .campClick(enabled=!stoppingDlna) { if(!active) selectEpisode(episode) }.padding(horizontal=9.dp),
                             contentAlignment=androidx.compose.ui.Alignment.Center){
                             Word(dramaEpisodeDisplayLabel(episode.label),15,if(active)Cinema else Color.White,bold=active)
                         }
@@ -1050,16 +1104,10 @@ fun DramaPlayerScreen(
                 if (castTarget != null && !castingToTv) {
                     Button(onClick = {
                         showDlnaPicker = true
-                        dlnaRenderers = emptyList()
-                        dlnaMessage = "正在搜索同一无线网络下支持投屏的电视…"
-                        dlnaController.discover { devices, message ->
-                            dlnaRenderers = devices
-                            dlnaMessage = message
-                        }
                     }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = Color.White), contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 0.dp, vertical = 4.dp)) {
                         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Outlined.Cast, contentDescription = "投屏到电视", tint = Color.White, modifier = Modifier.size(22.dp))
-                            Text("投屏到电视")
+                            Word("投屏到电视",15,Gold)
                         }
                     }
                 } else if (isPosterPreview) {
@@ -1138,16 +1186,16 @@ fun DramaPlayerScreen(
                                 stoppingDlna = false
                             }
                         }
-                    ) { Text("结束投屏", color = Color(0xFFEAA18F)) }
+                    ) { Text("结束投屏", color = Gold) }
                 }
                 if (dlnaStopFailed) {
                     TextButton(onClick = {
                         dlnaRenderer = null
                         dlnaStopFailed = false
                         castMessage = "已切回手机；电视未确认停止。"
-                    }) { Text("切回手机", color = Color(0xFFEAA18F)) }
+                    }) { Text("切回手机", color = Gold) }
                 } else if (dlnaRenderer == null && googleConnected) {
-                    TextButton(onClick = castController::endSession) { Text("结束投屏", color = Color(0xFFEAA18F)) }
+                    TextButton(onClick = castController::endSession) { Text("结束投屏", color = Gold) }
                 }
             } else if (castMessage.isNotBlank()) {
                 Text(castMessage, style = MaterialTheme.typography.bodySmall, color = Color.LightGray)
@@ -1161,7 +1209,7 @@ fun DramaPlayerScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("手机自动连播", color = Color.White)
                         Text(
-                            "本地视频播完后自动打开下一集",
+                            "这集播完后，自动播放下一集",
                             color = Color.LightGray,
                             style = MaterialTheme.typography.labelSmall
                         )
@@ -1181,30 +1229,27 @@ fun DramaPlayerScreen(
         }
     }
     if (showDlnaPicker) {
-        AlertDialog(
-            onDismissRequest = { showDlnaPicker = false },
-            title = { Text("选择电视") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(dlnaMessage, style = MaterialTheme.typography.bodyMedium)
-                    dlnaRenderers.forEach { renderer ->
-                        OutlinedButton(
-                            onClick = {
-                                showDlnaPicker = false
-                                if (castTarget != null && !castController.isConnected) {
-                                    dlnaStopFailed = false
-                                    dlnaRenderer = renderer
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text(renderer.friendlyName) }
+        CampSheet("选择电视",true,{showDlnaPicker=false}) {
+            Word(dlnaMessage,15,Mist,lines=6)
+            if(lookingForTv && !LocalStill.current) androidx.compose.material3.LinearProgressIndicator(modifier=Modifier.fillMaxWidth(),color=Gold)
+            else if (!lookingForTv && dlnaRenderers.isEmpty()) Capsule("重新搜索",Gold,Cinema,Icons.Outlined.Cast,Modifier.fillMaxWidth()) {
+                searchRound++
+            }
+            LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                items(dlnaRenderers) { renderer ->
+                    Row(Modifier.fillMaxWidth().background(Cloud.copy(.07f),RoundedCornerShape(18.dp)).clickable {
+                        showDlnaPicker=false
+                        if (castTarget != null && !castController.isConnected) {
+                            dlnaStopFailed=false
+                            dlnaRenderer=renderer
+                        }
+                    }.padding(16.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Cast,null,tint=Gold)
+                        Word(renderer.friendlyName,16,Cloud,Modifier.padding(start=12.dp),lines=3)
                     }
                 }
-            },
-            confirmButton = {
-                OutlinedButton(onClick = { showDlnaPicker = false }) { Text("关闭") }
             }
-        )
+        }
     }
     if (showPlaybackHelp) {
         PlaybackHelpDialog(
@@ -1272,7 +1317,7 @@ private fun PlayerLoadingIndicator(message: String) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.padding(20.dp)
     ) {
-        CircularProgressIndicator(color = Color(0xFFEAA18F), modifier = Modifier.size(30.dp), strokeWidth = 3.dp)
+        if (!LocalStill.current) CircularProgressIndicator(color = Gold, modifier = Modifier.size(30.dp), strokeWidth = 3.dp)
         Text(message.ifBlank { "正在加载播放器…" }, color = Color.White, style = MaterialTheme.typography.bodyLarge)
     }
 }
@@ -1285,36 +1330,22 @@ private fun PlaybackHelpDialog(
     onSwitchSource: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = Color(0xFFB34F3A)) },
-        title = { Text("没有画面？") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("先重试当前片源；如果仍然没有画面，再换一个片源。")
-                Text(
-                    if (usesSitePlayer) {
-                        "当前是站内播放器，画面由第三方页面渲染，应用不一定能准确观察到页面内部的黑屏或卡住。"
-                    } else {
-                        "当前是本地视频播放器，应用可以观察加载和播放状态；网络或片源异常时仍可能需要换源。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray
-                )
+    CampSheet("播放帮助",true,onDismiss) {
+        LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            if (!usesSitePlayer) item {
+                Word("横拖画面预览时间，松手跳转。双击左右两侧快退或快进 10 秒，双击中间暂停或播放。按住画面临时加速到 2 倍，松手恢复。",15,Mist,lines=8)
             }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TextButton(onClick = onDismiss) { Text("关闭") }
-                Button(onClick = onRetry) { Text("重试当前片源") }
+            item {
+                Word("没有画面？",17,Gold,bold=true)
+                Word(if (usesSitePlayer) "站内播放器可能没有返回画面。先重新加载，仍然黑屏时再换片源。"
+                    else "先重连当前片源。若仍卡在加载中，可切换到同一集的其他片源。",16,Cloud,lines=8)
             }
-        },
-        dismissButton = if (canSwitchSource) {
-            {
-                OutlinedButton(onClick = onSwitchSource) { Text("换个片源") }
+            item { Capsule("重试当前片源",Gold,Cinema,Icons.Outlined.Refresh,Modifier.fillMaxWidth(),onRetry) }
+            if (canSwitchSource) item {
+                Capsule("换个片源",Cloud.copy(.1f),Gold,modifier=Modifier.fillMaxWidth(),action=onSwitchSource)
             }
-        } else null
-    )
+        }
+    }
 }
 
 @Composable
@@ -1427,19 +1458,49 @@ internal fun NativePlayerSurface(
     onFullscreen: () -> Unit,
     onCheckpoint: () -> Unit = {},
     modifier: Modifier = Modifier,
-    immersive: Boolean = false
+    immersive: Boolean = false,
+    interactive: Boolean
 ) {
-    var positionMs by remember(player) { mutableStateOf(0L) }
-    var durationMs by remember(player) { mutableStateOf(0L) }
+    var positionMs by remember(player) { mutableStateOf(player.currentPosition.coerceAtLeast(0L)) }
+    var durationMs by remember(player) { mutableStateOf(player.duration.coerceAtLeast(0L)) }
+    var seekable by remember(player) { mutableStateOf(player.isCurrentMediaItemSeekable) }
     var isPlaying by remember(player) { mutableStateOf(player.isPlaying) }
-    var draggedProgress by remember(player) { mutableStateOf<Float?>(null) }
-
-    LaunchedEffect(player) {
-        while (true) {
+    var draggedProgress by remember(player, immersive, interactive) { mutableStateOf<Float?>(null) }
+    var dragOrigin by remember(player, immersive, interactive) { mutableStateOf<Long?>(null) }
+    var controls by remember(player, immersive) { mutableStateOf(true) }
+    val checkpoint by rememberUpdatedState(onCheckpoint)
+    fun seekTo(target: Long) {
+        val duration = player.duration
+        if (player.isCurrentMediaItemSeekable && duration > 0L) {
+            positionMs = target.coerceIn(0L, duration)
+            player.seekTo(positionMs)
+            checkpoint()
+        }
+    }
+    DisposableEffect(player, immersive) {
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                isPlaying = player.isPlaying
+                durationMs = player.duration.coerceAtLeast(0L)
+                seekable = player.isCurrentMediaItemSeekable
+                positionMs = player.currentPosition.coerceAtLeast(0L)
+                if (!seekable || events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+                    draggedProgress = null
+                    dragOrigin = null
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+    // Do not invalidate the entire native video surface when controls are hidden.
+    LaunchedEffect(player, isPlaying, controls, interactive) {
+        if (interactive && controls) {
             positionMs = player.currentPosition.coerceAtLeast(0L)
-            durationMs = player.duration.takeIf { it > 0L } ?: 0L
-            isPlaying = player.isPlaying
-            delay(500)
+            while (isPlaying) {
+                delay(500)
+                positionMs = player.currentPosition.coerceAtLeast(0L)
+            }
         }
     }
 
@@ -1448,8 +1509,10 @@ internal fun NativePlayerSurface(
     } else 0f
 
     var quick by remember(player) { mutableStateOf(false) }
-    var controls by remember(player, immersive) { mutableStateOf(true) }
-    LaunchedEffect(immersive, controls, isPlaying, draggedProgress, quick) {
+    var hint by remember(player) { mutableStateOf<Pair<Long,String>?>(null) }
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    LaunchedEffect(hint) { if (hint!=null) { delay(870); hint=null } }
+    LaunchedEffect(immersive, controls, isPlaying, draggedProgress != null, quick) {
         if (immersive && isPlaying && controls && draggedProgress == null && !quick) {
             delay(3500)
             controls = false
@@ -1469,40 +1532,124 @@ internal fun NativePlayerSurface(
             update = { it.player = player },
             modifier = Modifier.fillMaxSize()
         )
+        // Keep the surface attached for Media3 preparation. Do not expose a
+        // hidden seek bar, a false zero duration or gesture targets under the cover.
+        if (!interactive) return@Box
         Box(Modifier.fillMaxSize().pointerInput(player, immersive) {
-            awaitEachGesture {
-                val down=awaitFirstDown()
-                if (awaitLongPressOrCancellation(down.id) != null) {
-                    val original = player.playbackParameters
-                    try {
-                        player.setPlaybackSpeed(2f)
-                        quick=true
-                        waitForUpOrCancellation()
-                    } finally {
-                        player.playbackParameters=original
-                        quick=false
+            var distance = 0f
+            detectHorizontalDragGestures(
+                onDragStart = {
+                    if (player.isCurrentMediaItemSeekable && player.duration > 0L && !quick) {
+                        distance = 0f
+                        dragOrigin = player.currentPosition.coerceAtLeast(0L)
                     }
-                } else if (immersive) controls = !controls
-            }
+                },
+                onDragCancel = {
+                    dragOrigin = null
+                    draggedProgress = null
+                },
+                onDragEnd = {
+                    if (dragOrigin != null) draggedProgress?.let { seekTo((it.toDouble() * durationMs).roundToLong()) }
+                    dragOrigin = null
+                    draggedProgress = null
+                },
+                onHorizontalDrag = { change, delta ->
+                    val origin = dragOrigin
+                    if (origin != null && size.width > 0 && durationMs > 0L) {
+                        change.consume()
+                        distance += delta
+                        val target = scrubPosition(origin, durationMs, distance / size.width)
+                        draggedProgress = target.toFloat() / durationMs
+                    }
+                }
+            )
+        }.pointerInput(player, immersive) {
+            detectTapGestures(
+                onPress = {
+                    val speed = player.playbackParameters
+                    try { tryAwaitRelease() }
+                    finally {
+                        if (quick) {
+                            player.playbackParameters = speed
+                            quick = false
+                        }
+                    }
+                },
+                onLongPress = {
+                    if(player.isPlaying) {
+                        player.setPlaybackSpeed(2f)
+                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                        quick=true
+                    }
+                },
+                onDoubleTap = { at ->
+                    val jump = playerJump(at.x/size.width)
+                    val caption = when {
+                        jump==0L && player.isPlaying -> {
+                            player.pause()
+                            checkpoint()
+                            isPlaying = false
+                            "已暂停"
+                        }
+                        jump==0L -> {
+                            if (player.playbackState==Player.STATE_ENDED) player.seekTo(0)
+                            player.play()
+                            "继续播放"
+                        }
+                        player.isCurrentMediaItemSeekable && player.duration>0L -> {
+                            val next = (player.currentPosition+jump).coerceIn(0,player.duration)
+                            seekTo(next)
+                            (if(jump>0) "快进" else "快退") + "  ·  " + formatVideoTime(next)
+                        }
+                        else -> "暂时无法跳转"
+                    }
+                    hint = System.nanoTime() to caption
+                },
+                onTap = { if (immersive) controls = !controls }
+            )
         })
-        if (quick) Word("2×  快进中",14,Gold,Modifier.align(androidx.compose.ui.Alignment.TopCenter).padding(12.dp))
+        val badge = when {
+            quick -> "2×  快进中"
+            draggedProgress != null -> {
+                val target = (progress.toDouble() * durationMs).roundToLong()
+                val from = dragOrigin ?: positionMs
+                val diff = (target - from) / 1000
+                formatVideoTime(target) + if (diff == 0L) "" else "    " + (if (diff > 0) "+" else "") + "$diff 秒"
+            }
+            else -> hint?.second
+        }
+        if(badge!=null) Word(badge,14,Gold,Modifier.align(androidx.compose.ui.Alignment.TopCenter)
+            .padding(top=12.dp).campScene(hint?.first ?: 0L)
+            .background(Color.Black.copy(.76f),RoundedCornerShape(20.dp)).padding(horizontal=16.dp,vertical=7.dp)
+            .semantics { if (draggedProgress == null) liveRegion = LiveRegionMode.Polite })
         if (controls) Box(
             modifier = Modifier
                 .align(androidx.compose.ui.Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6000000))))
+                .fillMaxWidth().campScene(controls,enabled=immersive)
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xEE000000))))
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
+            val elapsed=formatVideoTime(if(draggedProgress!=null) (progress*durationMs).toLong() else positionMs)
+            val total=if (durationMs > 0) formatVideoTime(durationMs) else "--:--"
+            val splitClock = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.10f ||
+                LocalConfiguration.current.screenWidthDp < 350 || (elapsed.length + total.length > 12 && !immersive)
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (splitClock) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                    Text(elapsed,color=Color.White,style=MaterialTheme.typography.labelLarge,maxLines=1)
+                    Text(total,color=Color.White,style=MaterialTheme.typography.labelLarge,maxLines=1)
+                }
                 Slider(
                     value = progress,
+                    modifier = Modifier.fillMaxWidth().height(32.dp).semantics {
+                        contentDescription = "播放进度"
+                        stateDescription = "$elapsed / $total"
+                    },
                     onValueChange = { draggedProgress = it },
                     onValueChangeFinished = {
-                        draggedProgress?.let { player.seekTo((it * durationMs).toLong()) }
+                        draggedProgress?.let { seekTo((it.toDouble() * durationMs).roundToLong()) }
                         draggedProgress = null
-                        onCheckpoint()
                     },
-                    enabled = durationMs > 0L,
+                    enabled = seekable && durationMs > 0L,
                     colors = SliderDefaults.colors(
                         thumbColor = Color.White,
                         activeTrackColor = Gold,
@@ -1510,15 +1657,14 @@ internal fun NativePlayerSurface(
                         disabledThumbColor = Color.White.copy(alpha = .5f),
                         disabledActiveTrackColor = Color.White.copy(alpha = .32f),
                         disabledInactiveTrackColor = Color.White.copy(alpha = .18f)
-                    ),
-                    modifier = Modifier.fillMaxWidth().height(24.dp)
+                    )
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalArrangement = if (splitClock) Arrangement.SpaceBetween else Arrangement.spacedBy(2.dp)
                 ) {
-                    IconButton(onClick = { player.seekBack() }) {
+                    IconButton(enabled = seekable && durationMs > 0, onClick = { seekTo(player.currentPosition - 5_000L) }) {
                         Icon(Icons.Outlined.Replay5, contentDescription = "后退 5 秒", tint = Color.White)
                     }
                     IconButton(onClick = {
@@ -1535,14 +1681,14 @@ internal fun NativePlayerSurface(
                             if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                             contentDescription = if (isPlaying) "暂停" else "播放",
                             tint = Color.White,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(30.dp).campScene(isPlaying, animateInitial=false)
                         )
                     }
-                    IconButton(onClick = { player.seekForward() }) {
+                    IconButton(enabled = seekable && durationMs > 0, onClick = { seekTo(player.currentPosition + 5_000L) }) {
                         Icon(Icons.Outlined.Forward5, contentDescription = "前进 5 秒", tint = Color.White)
                     }
-                    Text(
-                        "${formatVideoTime(positionMs)} / ${formatVideoTime(durationMs)}",
+                    if (!splitClock) Text(
+                        "$elapsed / $total",
                         color = Color.White,
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.weight(1f)
@@ -1554,6 +1700,43 @@ internal fun NativePlayerSurface(
             }
         }
     }
+}
+
+// A full-width drag covers at most two minutes. Short clips allow fine control.
+internal fun scrubPosition(origin: Long, duration: Long, distance: Float): Long {
+    if (duration <= 0L) return 0L
+    val start = origin.coerceIn(0L, duration)
+    if (!distance.isFinite()) return start
+    val span = (duration / 3L).coerceIn(15_000L, 120_000L).coerceAtMost(duration)
+    val change = (distance.coerceIn(-1f, 1f).toDouble() * span).roundToLong()
+    return start + change.coerceIn(-start, duration - start)
+}
+
+internal fun nextPlaybackSpeed(current: Float): Float = when (current) {
+    1f -> 1.25f
+    1.25f -> 1.5f
+    1.5f -> 2f
+    2f -> .75f
+    else -> 1f
+}
+
+// Reserve the widest speed and three 48dp actions even before the player exists.
+internal fun playerHeadingSize(widthDp: Int, fontScale: Float): Int {
+    val speedWidth = maxOf(64f, 52f * fontScale + 8f)
+    return ((widthDp - 32 - 3 * 48 - speedWidth) / (3.2f * fontScale)).toInt().coerceAtMost(22)
+}
+
+internal fun playerJump(fraction: Float): Long = when {
+    fraction < .33f -> -10_000L
+    fraction > .67f -> 10_000L
+    else -> 0L
+}
+
+internal fun standbyEpisodeLabel(episode: String?, lastWatchedMs: Long): String? {
+    val label = episode?.takeIf { it.isNotBlank() }
+    if (lastWatchedMs <= 1_500L) return label
+    val stamp = "上次看到 " + formatVideoTime(lastWatchedMs)
+    return if (label == null) stamp else "$label  ·  $stamp"
 }
 
 private fun formatVideoTime(milliseconds: Long): String {
@@ -1573,6 +1756,7 @@ private fun SitePlayerWebView(
     hasAlternativeSource: Boolean = false,
     onSwitchSource: () -> Boolean = { false },
     probeForTv: Boolean = false,
+    contextInfo: DramaPlaybackUiState? = null,
     modifier: Modifier = Modifier
 ) {
     var retryKey by remember(episodeUrl) { mutableStateOf(0) }
@@ -1684,7 +1868,8 @@ private fun SitePlayerWebView(
             )
         }
         SitePlayerFeedback.Loading -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            PlayerLoadingIndicator("正在加载播放器…")
+            if (contextInfo != null) PlayerStandby(contextInfo,"正在连接播放器…")
+            else PlayerLoadingIndicator("正在加载播放器…")
         }
         SitePlayerFeedback.None -> Unit
     }
