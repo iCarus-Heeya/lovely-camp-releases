@@ -1,8 +1,9 @@
 # Project Memory
 
-## 2026-12-19 — 0.10.4（137）正式发布准备
+## 2026-12-19 — 0.10.4（137）正式发布
 
-- 从公开的 134 与本地 135、136 升级，沿用 com.lovelyreader 和原证书。发布使用 [0.10.4 记录](docs/releases/v0.10.4.md)及[公开说明](docs/releases/notes/v0.10.4.md)。以下为发布前的历史验证。
+- [GitHub Latest](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.10.4%2B137) 和[直接下载](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/download/v0.10.4%2B137/lovely-camp-v0.10.4.apk)已匿名访问。[签名、摘要、发布提交与实测](docs/releases/v0.10.4.md)。标签 v0.10.4+137 指向 `f7eb6b006bf5ef3c8ad6b6c18c8ef10d3ae67798`。下载 SHA-256 为 `73b4e12b15ceef180bc8c9749be5e072789ab9571f41cc2a8bfae27d0bc774e4`。原证书和 10 张启动图复核通过，继续隐藏有声入口。
+- 运行更新器读取公开响应，134、135 和 136 可升级，137 显示已是最新版。根目录仅保留本版正式和调试安装包，136 已归档。未操作用户正式安装。下文是发布前的阶段记录。
 
 ## 2026-12-19 — 0.10.4（137）阅读与追剧 UX 复测
 
