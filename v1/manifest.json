@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "feedVersion": "2026-12-18.0937-tvmaze-d8adeeac11c38680",
-  "generatedAt": "2026-12-18T09:37:10Z",
-  "dataAsOf": "2026-12-18T09:37:10Z",
-  "expiresAt": "2026-12-19T09:37:10Z",
-  "staleUntil": "2026-12-25T09:37:10Z",
+  "feedVersion": "2026-12-19.0914-tvmaze-b68385339f49f060",
+  "generatedAt": "2026-12-19T09:14:03Z",
+  "dataAsOf": "2026-12-19T09:14:03Z",
+  "expiresAt": "2026-12-20T09:14:03Z",
+  "staleUntil": "2026-12-26T09:14:03Z",
   "itemPath": "items.ndjson.gz",
-  "itemBytes": 8089,
-  "itemSha256": "d5cab61845173852ca892513f7a7f141ece11c4182b1a99e927620c54d817b3e",
+  "itemBytes": 7876,
+  "itemSha256": "456fca266fb61baa7540fd7d26243efad08e5a85cf3b231552ea911eeb114722",
   "catalogIndex": {
-    "catalogVersion": "2026-12-18.0937-tvmaze",
-    "generatedAt": "2026-12-18T09:37:10Z",
+    "catalogVersion": "2026-12-19.0914-tvmaze",
+    "generatedAt": "2026-12-19T09:14:03Z",
     "methodologyVersion": "tvmaze-upcoming-rated-30-days-v1",
     "identityMapVersion": "tvmaze-id-v1",
     "sourcePolicy": "tvmaze-only",
-    "itemCount": 253,
+    "itemCount": 244,
     "metadataCoverage": {
-      "year": 253,
-      "genre": 180,
-      "total": 253,
+      "year": 244,
+      "genre": 182,
+      "total": 244,
       "poster": 0
     },
     "capabilities": {
@@ -79,10 +79,6 @@
         {
           "id": "家庭",
           "label": "家庭"
-        },
-        {
-          "id": "少儿",
-          "label": "少儿"
         },
         {
           "id": "律政",
@@ -175,7 +171,6 @@
         2002,
         2000,
         1999,
-        1997,
         1995,
         1993,
         1990,
@@ -216,7 +211,7 @@
       "sourcePolicy": "tvmaze-only"
     },
     "itemAsset": "items.ndjson.gz",
-    "catalogFingerprint": "d8adeeac11c38680",
+    "catalogFingerprint": "b68385339f49f060",
     "sourceStatuses": [
       {
         "sourceId": "tvmaze",
