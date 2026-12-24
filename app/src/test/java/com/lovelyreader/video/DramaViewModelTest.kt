@@ -271,6 +271,50 @@ class DramaViewModelTest {
     }
 
     @Test
+    fun `a blank web player never replaces viewing history and old frames cannot confirm a switch`() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/title/drama")
+        val sources = (1..3).map { VideoSource("source$it", title.id, "线路$it") }
+        val episodes = sources.map { VideoEpisode("ep-${it.id}", it.id, "第1集", "https://video.example/${it.id}", 0, title.id) }
+        val saved = FakeLibrary().apply { recentEpisodeId = "last-working" }
+        val viewModel = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok")),
+            FakeAdapter(VideoTitleDetail(title, sources), episodes.groupBy { it.sourceId },
+                episodes.associate { it.id to VideoMediaLink(it.url, playbackMode = VideoPlaybackMode.SITE_PLAYER) }),
+            saved, FakeDownloadEnqueuer(), this
+        )
+        advanceUntilIdle()
+        viewModel.openTitle(title)
+        advanceUntilIdle()
+        viewModel.openEpisode(episodes.first())
+        advanceUntilIdle()
+        val first = viewModel.playback.value.playbackToken
+        assertEquals("last-working", saved.recentEpisodeId)
+        assertTrue(viewModel.tryNextPlaybackSource())
+        advanceUntilIdle()
+        val second = viewModel.playback.value.playbackToken
+        assertTrue(viewModel.tryNextPlaybackSource())
+        advanceUntilIdle()
+        assertFalse(viewModel.hasAlternativePlaybackSource())
+        assertFalse(viewModel.tryNextPlaybackSource())
+        viewModel.confirmPlayback(first)
+        viewModel.confirmPlayback(second)
+        assertEquals("last-working", saved.recentEpisodeId)
+        assertEquals("source1", saved.selectedSourceId("drama"))
+        val third = viewModel.playback.value.playbackToken
+        viewModel.confirmPlayback(third)
+        viewModel.confirmPlayback(third)
+        assertEquals("ep-source3", saved.recentEpisodeId)
+        assertEquals("source3", saved.selectedSourceId("drama"))
+        assertEquals(1, saved.viewingCalls)
+        viewModel.openEpisode(episodes.last())
+        advanceUntilIdle()
+        val fourth = viewModel.playback.value.playbackToken
+        viewModel.closePlayback()
+        viewModel.confirmPlayback(fourth)
+        assertEquals(1, saved.viewingCalls)
+    }
+
+    @Test
     fun `player failure can switch to the next source and reopen the same episode`() = runTest {
         val title = VideoTitle("drama", "Drama", "https://video.example/drama")
         val siteSource = VideoSource("site", title.id, "站内播放")
@@ -963,6 +1007,7 @@ class DramaViewModelTest {
     private class FakeLibrary : DramaLibrary {
         private val selectedSources = mutableMapOf<String, String>()
         private val downloads = mutableListOf<VideoDownloadTask>()
+        var viewingCalls = 0
         var recentEpisodeId: String? = null
         var recent: VideoRecentViewing? = null
         var history: List<VideoRecentViewing> = emptyList()
@@ -972,6 +1017,7 @@ class DramaViewModelTest {
         override fun selectedSourceId(titleId: String): String? = selectedSources[titleId]
         override fun selectSource(titleId: String, sourceId: String) { selectedSources[titleId] = sourceId }
         override fun recordViewing(title: VideoTitle, source: VideoSource, episode: VideoEpisode) {
+            viewingCalls++
             recentEpisodeId = episode.id
         }
         override fun recentViewing(): VideoRecentViewing? = recent ?: recentEpisodeId?.let { episodeId ->

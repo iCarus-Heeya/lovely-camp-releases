@@ -177,4 +177,20 @@ class SitePlayerNavigationPolicyTest {
         assertTrue(shouldRevealProviderPlayerContainer(true))
         assertFalse(shouldRevealProviderPlayerContainer(false))
     }
+
+    @Test fun blockedNoticeMustBeAnInsecureFrameOnThisEpisode() {
+        val page = "https://www.catalogue.example/play/2"
+        val error = "Mixed Content: The page at 'https://m.catalogue.example/play/2' was loaded over HTTPS, " +
+            "but requested an insecure frame 'http://catalogue.example/'. This request has been blocked."
+        assertTrue(blockedPlayerFrame(error, page))
+        assertFalse(blockedPlayerFrame(error.replace("frame", "image"), page))
+        assertFalse(blockedPlayerFrame(error.replace("frame", "script"), page))
+        assertFalse(blockedPlayerFrame(error.replace("play/2", "play/4"), page))
+        assertFalse(blockedPlayerFrame(error.replace("m.catalogue", "m.unrelated"), page))
+        assertFalse(blockedPlayerFrame("Mixed Content: a warning", page))
+        assertEquals(setOf("https://catalogue.example", "https://m.catalogue.example", "https://www.catalogue.example"),
+            episodeOrigins(page))
+        assertTrue(episodeOrigins("https://user@catalogue.example/ep").isEmpty())
+        assertTrue(episodeOrigins("file:///local").isEmpty())
+    }
 }

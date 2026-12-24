@@ -567,7 +567,7 @@ class DramaViewModel(
         val request = ++episodesRequest
         pendingSourceId = null
         pendingSourcePreservesPlayback = false
-        library.selectSource(detail.title.id, source.id)
+        if (!preservePlayback) library.selectSource(detail.title.id, source.id)
         _selectedSource.value = source
         if (!preservePlayback) unavailablePlaybackSources.remove(source.id)
         _sourceEpisodes.value = emptyList()
@@ -802,14 +802,15 @@ class DramaViewModel(
                     message = "当前片源没有可播放的地址，可以重试或选择其他片源。"
                 )
             } else {
-                unavailablePlaybackSources.remove(source.id)
-                library.recordSourceResult(title.id, source.id, success = true)
                 val owner = PlaybackOwner(title, source, episode)
                 playbackOwners.entries.removeAll { it.value.key == owner.key }
                 playbackOwners[request] = owner
                 while (playbackOwners.size > 6) playbackOwners.remove(playbackOwners.keys.first())
-                library.recordViewing(title, source, episode)
-                refreshRecentViewingState()
+                // An episode document can be a blank gateway. Do not overwrite the last
+                // working source or history until the video actually starts.
+                if (media.playbackMode == com.lovelyreader.video.VideoPlaybackMode.DIRECT_MEDIA) {
+                    recordStarted(owner)
+                }
                 DramaPlaybackUiState(
                     titleName = titleName, episode = episode, media = media, posterUrl = posterUrl,
                     playbackToken = request, initialPositionMs = library.episodePosition(title, source, episode)
@@ -841,11 +842,28 @@ class DramaViewModel(
 
     private data class PlaybackOwner(val title: VideoTitle, val source: VideoSource, val episode: VideoEpisode) {
         val key = videoEpisodeCheckpointKey(title, source, episode)
+        var started = false
+    }
+
+    fun confirmPlayback(token: Int) {
+        if (token != playbackRequest || token != _playback.value.playbackToken) return
+        playbackOwners[token]?.let(::recordStarted)
+    }
+
+    private fun recordStarted(owner: PlaybackOwner) {
+        if (owner.started) return
+        owner.started = true
+        val (title, source, episode) = owner
+        unavailablePlaybackSources.remove(source.id)
+        library.selectSource(title.id, source.id)
+        library.recordSourceResult(title.id, source.id, success = true)
+        library.recordViewing(title, source, episode)
+        refreshRecentViewingState()
     }
 
     /** A final disposal callback can arrive after switching away from this episode. */
     fun recordPlaybackPosition(playbackToken: Int, positionMs: Long) {
-        val owner = playbackOwners[playbackToken] ?: return
+        val owner = playbackOwners[playbackToken]?.takeIf { it.started } ?: return
         library.recordEpisodePosition(owner.title, owner.source, owner.episode, positionMs, System.currentTimeMillis())
         refreshRecentViewingState()
     }

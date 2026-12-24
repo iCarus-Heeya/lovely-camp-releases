@@ -7,7 +7,9 @@ import android.content.ClipboardManager
 import android.view.ViewGroup
 import android.view.View
 import android.util.Log
-import android.webkit.JavascriptInterface
+import com.lovelyreader.video.PlayerScriptRecovery
+import com.lovelyreader.video.isPlayerDecodingFailure
+import com.lovelyreader.video.playerAssetHost
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
@@ -379,7 +381,8 @@ internal fun DramaScreen(
             onSwitchSource = viewModel::tryNextPlaybackSource,
             onBack = ::leavePlayer,
             modifier = target,
-            onPlaybackPositionChanged = viewModel::recordPlaybackPosition
+            onPlaybackPositionChanged = viewModel::recordPlaybackPosition,
+            onPlaybackStarted = viewModel::confirmPlayback
         )
     }
     if (showDiagnostics) {
@@ -586,14 +589,15 @@ fun DramaPlayerScreen(
     /** Opaque ViewModel playback identity used to reject late checkpoints. */
     playbackToken: Int = playback.playbackToken,
     /** Persists local Media3 checkpoints; site players and cast do not call it. */
-    onPlaybackPositionChanged: (Int, Long) -> Unit = { _, _ -> }
+    onPlaybackPositionChanged: (Int, Long) -> Unit = { _, _ -> },
+    onPlaybackStarted: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
     val marks = remember(episodes) { episodeMarks(episodes) }
     val playingLabel = playback.episode?.let { marks[it.id]?.label ?: it.label }
     val playbackUrl = playback.media?.playbackUrl
     var castRetry by remember { mutableStateOf(0) }
-    var discoveredMedia by remember(playback.episode?.id, playbackUrl) {
+    var discoveredMedia by remember(playback.episode?.id, playbackUrl, playbackToken) {
         mutableStateOf<com.lovelyreader.video.VideoMediaLink?>(null)
     }
     val effectiveMedia = playbackMedia(playback.media, discoveredMedia)
@@ -701,7 +705,8 @@ fun DramaPlayerScreen(
     val cinemaScroll = rememberScrollState()
     BackHandler(enabled=lightsOut) { lightsOut=false }
     LaunchedEffect(lightsOut) { if(lightsOut) cinemaScroll.scrollTo(0) }
-    var showNativeFullscreen by remember(effectivePlaybackUrl) { mutableStateOf(false) }
+    var showNativeFullscreen by remember(effectivePlaybackUrl, playbackToken) { mutableStateOf(false) }
+    var siteFrameVisible by remember(playbackToken, playbackUrl, castingToTv) { mutableStateOf(false) }
     val player = remember(effectivePlaybackUrl, usesSitePlayer, playback.episode?.id, playbackToken) {
         effectivePlaybackUrl?.takeUnless { usesSitePlayer }?.let { url ->
             ExoPlayer.Builder(context).build().apply {
@@ -802,6 +807,7 @@ fun DramaPlayerScreen(
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && !latestCastingToTv) onPlaybackStarted(playbackToken)
                 if (!isPlaying && !latestCastingToTv) savePlaybackCheckpoint(null)
             }
         }
@@ -910,7 +916,7 @@ fun DramaPlayerScreen(
 
     // Retain a single PlayerView, its decoder and its surface when changing modes.
     // A second window has its own insets and can steal the player from the inline view.
-    val fullscreen = showNativeFullscreen && player != null && !castingToTv && !isPosterPreview
+    val fullscreen = showNativeFullscreen && (player != null || (usesSitePlayer && siteFrameVisible)) && !castingToTv && !isPosterPreview
     val canControl = player != null && resumeApplied && !nativePlaybackError && !nativeBufferingTimedOut &&
         !(nativeBuffering && player.currentPosition < 1500L)
     BackHandler(enabled = fullscreen) { showNativeFullscreen = false }
@@ -1015,6 +1021,8 @@ fun DramaPlayerScreen(
                 playback.isLoading -> PlayerStandby(playback, playback.message)
                 usesSitePlayer && playbackUrl != null -> SitePlayerWebView(
                     contextInfo = playback,
+                    onPlaying = { onPlaybackStarted(playbackToken) },
+                    onVisible = { siteFrameVisible = true },
                     episodeUrl = playbackUrl,
                     onMediaDiscovered = { candidate -> discoveredMedia = candidate },
                     hasAlternativeSource = hasAlternativeSource,
@@ -1073,6 +1081,11 @@ fun DramaPlayerScreen(
                 val headingSize = playerHeadingSize(width, scale)
                 if (headingSize >= 14) Word("放映厅",headingSize,Gold,Modifier.weight(1f),brush=true)
                 else Spacer(Modifier.weight(1f))
+                if (usesSitePlayer && siteFrameVisible && !castingToTv) {
+                    androidx.compose.material3.IconButton(onClick = { showNativeFullscreen = true }) {
+                        Icon(Icons.Outlined.Fullscreen, "全屏", tint = Gold)
+                    }
+                }
                 if (player != null && !castingToTv) {
                     val label = chosenSpeed.toString().removeSuffix(".0")
                     TextButton(
@@ -1799,240 +1812,288 @@ private fun SitePlayerWebView(
     onSwitchSource: () -> Boolean = { false },
     probeForTv: Boolean = false,
     contextInfo: DramaPlaybackUiState? = null,
+    onPlaying: () -> Unit = {},
+    onVisible: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var retryKey by remember(episodeUrl) { mutableStateOf(0) }
-    key(episodeUrl, retryKey) {
-    var playerReady by remember { mutableStateOf(false) }
-    var entryPageFinished by remember { mutableStateOf(false) }
-    var mainFrameFailed by remember { mutableStateOf(false) }
-    var providerFailed by remember { mutableStateOf(false) }
-    var confirmedPlayerUrl by remember { mutableStateOf<String?>(null) }
-    var loadTimedOut by remember { mutableStateOf(false) }
-    LaunchedEffect(episodeUrl, retryKey) {
-        loadTimedOut = false
-        delay(15_000)
-        if (!playerReady && !providerFailed) loadTimedOut = true
-    }
-    Box(modifier = modifier) {
-    AndroidView(
-        factory = { viewContext ->
-            WebView(viewContext).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                // The provider gateway is embedded cross-origin. Chrome sends
-                // the browser UA and permits the provider's session cookies;
-                // the default Android WebView marker (`; wv`) otherwise makes
-                // several gateways return only an empty black shell.
-                settings.userAgentString = browserCompatibleSitePlayerUserAgent(settings.userAgentString)
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                settings.cacheMode = WebSettings.LOAD_DEFAULT
-                settings.mediaPlaybackRequiresUserGesture = probeForTv
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                setBackgroundColor(android.graphics.Color.BLACK)
-                overScrollMode = WebView.OVER_SCROLL_NEVER
-                addJavascriptInterface(
-                    SitePlayerFrameBridge(
-                        episodeUrl = episodeUrl,
-                        onPlayerFrameFound = { playerUrl ->
-                            post {
-                                confirmedPlayerUrl = playerUrl
+    var retryHost by remember(episodeUrl, retryKey) { mutableStateOf<String?>(null) }
+    val currentMedia by rememberUpdatedState(onMediaDiscovered)
+    val currentSwitch by rememberUpdatedState(onSwitchSource)
+    val currentPlaying by rememberUpdatedState(onPlaying)
+    val currentVisible by rememberUpdatedState(onVisible)
+    key(episodeUrl, retryKey, retryHost) {
+        val scripts = remember { retryHost?.let { PlayerScriptRecovery(it) } }
+        var playerReady by remember { mutableStateOf(false) }
+        var entryPageFinished by remember { mutableStateOf(false) }
+        var mainFrameFailed by remember { mutableStateOf(false) }
+        var providerFailed by remember { mutableStateOf(false) }
+        var blocked by remember { mutableStateOf(false) }
+        var failedHost by remember { mutableStateOf<String?>(null) }
+        var loadTimedOut by remember { mutableStateOf(false) }
+        var stopped by remember { mutableStateOf(false) }
+        val failed = mainFrameFailed || providerFailed || blocked
+        LaunchedEffect(playerReady, failed) {
+            if (!playerReady && !failed) {
+                delay(15_000)
+                loadTimedOut = true
+            }
+        }
+        LaunchedEffect(failedHost, playerReady, failed) {
+            val host = failedHost ?: return@LaunchedEffect
+            if (scripts != null || playerReady || failed) return@LaunchedEffect
+            // Do not restart a working player over a broken secondary asset.
+            delay(650)
+            if (!playerReady && !failed) retryHost = host
+        }
+        val switching = !probeForTv && blocked && !playerReady && hasAlternativeSource && !stopped
+        LaunchedEffect(switching) {
+            if (switching) {
+                delay(1200)
+                if (!currentSwitch()) stopped = true
+            }
+        }
+        Box(modifier = modifier) {
+            AndroidView(
+                factory = { viewContext ->
+                    WebView(viewContext).apply {
+                        layoutParams = android.view.ViewGroup.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.userAgentString = browserCompatibleSitePlayerUserAgent(settings.userAgentString)
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        settings.cacheMode = WebSettings.LOAD_DEFAULT
+                        settings.mediaPlaybackRequiresUserGesture = probeForTv
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        overScrollMode = WebView.OVER_SCROLL_NEVER
+                        val client = SitePlayerWebViewClient(
+                            episodeUrl = episodeUrl,
+                            scripts = scripts,
+                            onPlayerReady = { playerReady = true },
+                            onEntryPageFinished = { entryPageFinished = true },
+                            onMainFrameFailed = { mainFrameFailed = true },
+                            onProviderFrameFailed = { if (!playerReady) providerFailed = true },
+                            onBlocked = { if (!playerReady) blocked = true },
+                            onDecodeError = { if (failedHost == null) failedHost = it },
+                            onMediaDiscovered = { currentMedia(it) }
+                        )
+                        webViewClient = client
+                        if (probeForTv) {
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                            isFocusable = false
+                            setOnTouchListener { _, _ -> true }
+                        } else {
+                            webChromeClient = SitePlayerWebChromeClient(viewContext, episodeUrl) {
+                                client.onInsecureFrame(this)
                             }
-                        },
-                        onPlayerContainerFound = {
-                            post { playerReady = shouldRevealProviderPlayerContainer(true) }
+                            observeSiteVideo(episodeUrl) { playing ->
+                                if (client.active) {
+                                    playerReady = true
+                                    providerFailed = false
+                                    blocked = false
+                                    currentVisible()
+                                    if (playing) currentPlaying()
+                                }
+                            }
                         }
-                    ),
-                    "LovelyPlayerBridge"
-                )
-                if (probeForTv) {
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                    isFocusable = false
-                    setOnTouchListener { _, _ -> true }
-                } else {
-                    webChromeClient = SitePlayerWebChromeClient(viewContext, episodeUrl) { playerUrl ->
-                        confirmedPlayerUrl = playerUrl
+                        addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                                client.resize(view as WebView)
+                            }
+                        }
+                        // This keyed AndroidView has a single navigation owner. Recomposition
+                        // must not restart a provider that has moved from www to the mobile site.
+                        post { if (client.active) loadUrl(episodeUrl) }
+                    }
+                },
+                update = { webView ->
+                    val visibility = sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed || blocked)
+                    val interactive = !probeForTv && playerReady && visibility == SitePlayerContentVisibility.Visible
+                    webView.alpha = if (probeForTv || failed) 0f else 1f
+                    webView.importantForAccessibility = if (interactive) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                        else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    webView.setOnTouchListener { _, _ -> !interactive }
+                },
+                onRelease = { webView ->
+                    (webView.webViewClient as? SitePlayerWebViewClient)?.release()
+                    webView.webChromeClient = null
+                    webView.webViewClient = WebViewClient()
+                    webView.stopLoading()
+                    webView.onPause()
+                    webView.destroy()
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            if (!probeForTv) when (sitePlayerFeedback(playerReady, failed, loadTimedOut)) {
+                SitePlayerFeedback.Failed -> Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                    if (switching) {
+                        PlayerProblemPanel(
+                            title = "这条线路跳到了不安全的页面",
+                            message = "正在为你切换同一集的其他片源…",
+                            onRetry = { stopped = true }, retryLabel = "停止换源", onSwitchSource = null
+                        )
+                    } else {
+                        PlayerProblemPanel(
+                            title = when {
+                                !blocked -> "播放器连接失败"
+                                hasAlternativeSource -> "已拦截不安全的跳转"
+                                else -> "这集暂时没有可用线路"
+                            },
+                            message = if (blocked) "播放页跳转到未加密的网页，已停止加载。可以稍后重试或手动选源。"
+                                else "当前片源暂时无法连接，请重试或选择其他片源。",
+                            onRetry = { retryKey++ },
+                            onSwitchSource = if (hasAlternativeSource) ({ currentSwitch(); Unit }) else null
+                        )
                     }
                 }
-                webViewClient = SitePlayerWebViewClient(
-                    episodeUrl = episodeUrl,
-                    onPlayerFrameFound = { playerUrl ->
-                        confirmedPlayerUrl = playerUrl
-                    },
-                    onPlayerReady = { playerReady = true },
-                    onEntryPageFinished = { entryPageFinished = true },
-                    onMainFrameFailed = { mainFrameFailed = true },
-                    onProviderFrameFailed = { providerFailed = true },
-                    onMediaDiscovered = onMediaDiscovered,
-                    confirmedPlayerUrl = { confirmedPlayerUrl }
-                )
-                alpha = 0f
-                loadUrl(episodeUrl)
+                SitePlayerFeedback.Slow -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .90f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                    PlayerProblemPanel(
+                        title = if (entryPageFinished) "暂未收到视频" else "播放器加载较慢",
+                        message = playerWaitMessage(entryPageFinished, hasAlternativeSource),
+                        retryLabel = "重新加载",
+                        onRetry = { retryKey++ },
+                        onSwitchSource = if (hasAlternativeSource) ({ currentSwitch(); Unit }) else null
+                    )
+                }
+                SitePlayerFeedback.Loading -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                    if (contextInfo != null) PlayerStandby(contextInfo, if (scripts == null) "正在连接播放器…" else "正在重新加载播放器组件…")
+                    else PlayerLoadingIndicator("正在加载播放器…")
+                }
+                SitePlayerFeedback.None -> Unit
             }
-        },
-        update = { webView ->
-            webView.alpha = if (probeForTv) 0f else when (sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed)) {
-                SitePlayerContentVisibility.Visible -> 1f
-                SitePlayerContentVisibility.Hidden, SitePlayerContentVisibility.Failed -> 0f
-            }
-            if (shouldLoadSitePlayerEntry(webView.url, episodeUrl, confirmedPlayerUrl)) {
-                webView.loadUrl(episodeUrl)
-            }
-        },
-        onRelease = { webView ->
-            // A switched-away provider must not keep playing in a detached WebView.
-            // Pending site probes may still run briefly, so do not destroy the view here.
-            webView.stopLoading()
-            webView.loadUrl("about:blank")
-            webView.onPause()
-        },
-        modifier = Modifier.fillMaxSize()
-    )
-    val visibility = sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed)
-    if (!probeForTv) when (sitePlayerFeedback(playerReady, visibility == SitePlayerContentVisibility.Failed, loadTimedOut)) {
-        SitePlayerFeedback.Failed -> Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            PlayerProblemPanel(
-                title = "播放器连接失败",
-                message = "当前片源暂时无法连接，请重试或选择其他片源。",
-                onRetry = { retryKey++ },
-                onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
-            )
         }
-        SitePlayerFeedback.Slow -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .90f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            PlayerProblemPanel(
-                title = if (entryPageFinished) "暂未收到视频" else "播放器加载较慢",
-                message = playerWaitMessage(entryPageFinished, hasAlternativeSource),
-                retryLabel = "重新加载",
-                onRetry = { retryKey++ },
-                onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
-            )
-        }
-        SitePlayerFeedback.Loading -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            if (contextInfo != null) PlayerStandby(contextInfo,"正在连接播放器…")
-            else PlayerLoadingIndicator("正在加载播放器…")
-        }
-        SitePlayerFeedback.None -> Unit
-    }
-    }
     }
 }
 
 private class SitePlayerWebViewClient(
     private val episodeUrl: String,
-    private val onPlayerFrameFound: (String) -> Unit,
+    private val scripts: PlayerScriptRecovery?,
     private val onPlayerReady: () -> Unit,
     private val onEntryPageFinished: () -> Unit,
     private val onMainFrameFailed: () -> Unit,
     private val onProviderFrameFailed: () -> Unit,
-    private val onMediaDiscovered: (com.lovelyreader.video.VideoMediaLink) -> Unit,
-    private val confirmedPlayerUrl: () -> String?
+    private val onBlocked: () -> Unit,
+    private val onDecodeError: (String) -> Unit,
+    private val onMediaDiscovered: (com.lovelyreader.video.VideoMediaLink) -> Unit
 ) : WebViewClient() {
+    @Volatile var active = true
+        private set
+    private var insecureFrame = false
+    private var providerRequested = false
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    fun release() {
+        active = false
+        handler.removeCallbacksAndMessages(null)
+        scripts?.close()
+    }
+
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
         !isAllowedSitePlayerNavigation(request.url.toString())
 
+    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+        val recovery = scripts ?: return null
+        if (!active) return null
+        val url = request.url.toString()
+        if (playerAssetHost(url, request.method, request.isForMainFrame, request.requestHeaders) == null ||
+            !CookieManager.getInstance().getCookie(url).isNullOrEmpty()) return null
+        val result = recovery.load(url, request.method, request.isForMainFrame, request.requestHeaders) ?: return null
+        Log.i("LovelyPlayer", "recovered compressed player asset")
+        return android.webkit.WebResourceResponse(result.mime, "utf-8", 200, "OK", result.headers, result.bytes.inputStream())
+    }
+
     override fun onPageFinished(view: WebView, url: String) {
-        super.onPageFinished(view, url)
-        // Some WebView versions report the iframe's completed URL without a
-        // preceding onLoadResource callback. Treat that completed external
-        // player page as a confirmed frame so the app does not leave the
-        // player permanently transparent.
-        visibleProviderPlayerUrl(url, episodeUrl)?.let { playerUrl ->
-            Log.i("LovelyPlayer", "provider frame finished url=${redactPlayerDiagnosticUrl(playerUrl)}")
-            onPlayerFrameFound(playerUrl)
-            onPlayerReady()
-            return
-        }
-        if (shouldRevealConfirmedProviderPlayer(url, confirmedPlayerUrl())) {
-            onPlayerReady()
-            return
-        }
-        if (!isSitePlayerEntryPage(url, episodeUrl)) return
+        if (!active || !isSitePlayerEntryPage(url, episodeUrl)) return
         onEntryPageFinished()
-        // The page replaces its document while bootstrapping the provider player.
-        // A probe injected before that replacement is discarded, so check again
-        // after the site's scripts have completed their own player setup.
         probeProviderFrame(view)
-        view.postDelayed({ probeProviderFrame(view) }, 1_000)
-        view.postDelayed({ probeProviderFrame(view) }, 3_000)
-        view.postDelayed({ probeProviderFrame(view) }, 6_000)
-        view.postDelayed({ probeProviderFrame(view) }, 10_000)
-        view.postDelayed({ probeProviderFrame(view) }, 15_000)
-        view.postDelayed({ probeProviderFrame(view) }, 20_000)
+        for (delay in listOf(1_000L, 3_000L, 6_000L, 10_000L, 15_000L)) {
+            handler.postDelayed({ probeProviderFrame(view) }, delay)
+        }
+    }
+
+    fun onInsecureFrame(view: WebView) {
+        if (!active || !providerRequested || !isSitePlayerEntryPage(view.url.orEmpty(), episodeUrl)) return
+        insecureFrame = true
+        handler.postDelayed({ probeProviderFrame(view) }, 350)
     }
 
     override fun onLoadResource(view: WebView, url: String) {
-        super.onLoadResource(view, url)
-        com.lovelyreader.video.runtimeMediaFromLoadedUrl(url)?.let { media ->
-            Log.i("LovelyCast", "runtimeMediaCandidate=${com.lovelyreader.video.redactVideoUrl(media.playbackUrl)}")
-            onMediaDiscovered(media)
-        }
+        if (!active) return
+        com.lovelyreader.video.runtimeMediaFromLoadedUrl(url)?.let(onMediaDiscovered)
         if (isProviderFrameRequest(url, episodeUrl)) {
-            Log.i("LovelyPlayer", "provider frame request url=${redactPlayerDiagnosticUrl(url)}")
-            onPlayerFrameFound(url)
+            providerRequested = true
             isolateProviderPlayer(view)
-            view.postDelayed({ isolateProviderPlayer(view) }, 500)
-            view.postDelayed({ isolateProviderPlayer(view) }, 2_000)
+            handler.postDelayed({ isolateProviderPlayer(view) }, 500)
+            handler.postDelayed({ isolateProviderPlayer(view) }, 2_000)
         }
         if (url.contains("quanzhantonglan.js", ignoreCase = true)) {
-            view.postDelayed({ hideProviderAnnouncement(view) }, 250)
-            view.postDelayed({ hideProviderAnnouncement(view) }, 1_000)
-            view.postDelayed({ hideProviderAnnouncement(view) }, 3_000)
+            for (delay in listOf(250L, 1_000L, 3_000L)) handler.postDelayed({ hideProviderAnnouncement(view) }, delay)
         }
     }
 
-    override fun onReceivedError(
-        view: WebView,
-        request: WebResourceRequest,
-        error: android.webkit.WebResourceError
-    ) {
-        super.onReceivedError(view, request, error)
-        val resourceUrl = request.url.toString()
-        Log.w(
-            "LovelyPlayer",
-            "web resource error main=${request.isForMainFrame} code=${error.errorCode} " +
-                "description=${error.description} url=${redactPlayerDiagnosticUrl(resourceUrl)}"
-        )
-        // A failed optional asset must not hide a provider frame that can
-        // still render.  Only the iframe navigation (the opaque `url` request)
-        // is a fatal WebView error; later asset failures are handled by the
-        // provider controls or the bounded loading timeout.
-        if (isFatalSitePlayerRequest(resourceUrl, episodeUrl)) {
-            onProviderFrameFailed()
+    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+        if (!active) return
+        if (request.isForMainFrame) return onMainFrameFailed()
+        val url = request.url.toString()
+        if (scripts == null && providerRequested && isPlayerDecodingFailure(error.description.toString())) {
+            playerAssetHost(url, request.method, false, request.requestHeaders)?.let(onDecodeError)
         }
-        if (request.isForMainFrame) onMainFrameFailed()
+        if (isFatalSitePlayerRequest(url, episodeUrl)) confirmFailedFrame(view, url)
     }
 
-    override fun onReceivedHttpError(
-        view: WebView,
-        request: WebResourceRequest,
-        errorResponse: android.webkit.WebResourceResponse
-    ) {
-        super.onReceivedHttpError(view, request, errorResponse)
-        val resourceUrl = request.url.toString()
-        Log.w(
-            "LovelyPlayer",
-            "web http error main=${request.isForMainFrame} status=${errorResponse.statusCode} " +
-                "url=${redactPlayerDiagnosticUrl(resourceUrl)}"
-        )
-        if (errorResponse.statusCode >= 400 &&
-            isFatalSitePlayerRequest(resourceUrl, episodeUrl)
-        ) {
-            onProviderFrameFailed()
-        }
-        if (request.isForMainFrame && errorResponse.statusCode >= 400) onMainFrameFailed()
+    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: android.webkit.WebResourceResponse) {
+        if (!active || errorResponse.statusCode < 400) return
+        if (request.isForMainFrame) return onMainFrameFailed()
+        val url = request.url.toString()
+        if (isFatalSitePlayerRequest(url, episodeUrl)) confirmFailedFrame(view, url)
+    }
+
+    // Analytics pixels also use a parameter named "url". Confirm the actual iframe
+    // origin within the player, rather than turning a missing tracker into a fatal error.
+    private fun confirmFailedFrame(view: WebView, url: String) {
+        val uri = android.net.Uri.parse(url)
+        val origin = org.json.JSONObject.quote("${uri.scheme}://${uri.authority}")
+        view.evaluateJavascript(
+            """Array.from(document.querySelectorAll('.MacPlayer iframe[src]')).some(function(f){
+                return f.id!=='buffer' && new URL(f.src).origin === $origin;
+            })"""
+        ) { if (active && it == "true") onProviderFrameFailed() }
     }
 
     private fun probeProviderFrame(view: WebView) {
+        if (!active || !isSitePlayerEntryPage(view.url.orEmpty(), episodeUrl)) return
         isolateProviderPlayer(view)
         view.evaluateJavascript(
-            """(function(){var p=document.querySelector('.MacPlayer');var f=p?p.querySelector('iframe[src]'):document.querySelector('iframe[src]');var u=f?f.src:'';var inlineMedia=p&&p.querySelector('video,audio,canvas,object,embed');if(p&&inlineMedia&&window.LovelyPlayerBridge){window.LovelyPlayerBridge.onPlayerContainer();}if(u&&window.LovelyPlayerBridge){window.LovelyPlayerBridge.onFrame(u);}return u;})()"""
-        ) { rawUrl ->
-            val candidate = rawUrl?.trim()?.removePrefix("\"")?.removeSuffix("\"")?.takeIf(String::isNotBlank)
-            val playerUrl = visibleProviderPlayerUrl(candidate, episodeUrl) ?: return@evaluateJavascript
-            onPlayerFrameFound(playerUrl)
+            """(function(){
+                var p=document.querySelector('.MacPlayer');
+                if(!p){return 'waiting';}
+                if(Array.from(p.querySelectorAll('video')).some(function(v){
+                    return v.readyState>=2 && v.videoWidth>0;
+                })){return 'video';}
+                var players=Array.from(p.querySelectorAll('iframe[src]')).filter(function(f){
+                    return f.id!=='buffer' && f.clientWidth && f.clientHeight &&
+                        /^https?:/.test(f.src) && new URL(f.src).origin!==location.origin;
+                });
+                // A blocked redirect leaves the original blank document accessible.
+                // A live cross-origin frame has no readable contentDocument.
+                if(players.length && players.every(function(f){
+                    return f.contentDocument && f.contentDocument.URL==='about:blank';
+                })){return 'blank';}
+                return 'waiting';
+            })()""".trimIndent()
+        ) { result ->
+            if (!active) return@evaluateJavascript
+            when (result) {
+                "\"video\"" -> onPlayerReady()
+                "\"blank\"" -> if (insecureFrame) onBlocked()
+            }
         }
     }
 
@@ -2047,7 +2108,17 @@ private class SitePlayerWebViewClient(
      * Preserve the provider iframe in its original page context, while removing the catalogue
      * site's logo, navigation, advertisements and page title from the WebView viewport.
      */
+    fun resize(view: WebView) {
+        if (!active || !isSitePlayerEntryPage(view.url.orEmpty(), episodeUrl)) return
+        isolateProviderPlayer(view)
+        handler.postDelayed({ if (active) isolateProviderPlayer(view) }, 180)
+    }
+
     private fun isolateProviderPlayer(view: WebView) {
+        if (!active || view.width <= 0 || view.height <= 0) return
+        val pixelRatio = view.resources.displayMetrics.density
+        val width = (view.width / pixelRatio).roundToInt()
+        val height = (view.height / pixelRatio).roundToInt()
         val selectors = providerSiteChromeSelectors().joinToString(",")
         view.evaluateJavascript(
             """(function(){
@@ -2063,23 +2134,40 @@ private class SitePlayerWebViewClient(
                     });
                     parent=parent.parentElement;
                 }
-                document.body.style.setProperty('margin','0','important');
-                document.documentElement.style.setProperty('margin','0','important');
-                document.documentElement.style.setProperty('width','100%','important');
-                document.documentElement.style.setProperty('height','100%','important');
-                document.documentElement.style.setProperty('overflow','hidden','important');
-                document.body.style.setProperty('width','100%','important');
-                document.body.style.setProperty('height','100%','important');
-                document.body.style.setProperty('overflow','hidden','important');
-                player.style.setProperty('margin','0','important');
-                player.style.setProperty('position','fixed','important');
-                player.style.setProperty('inset','0','important');
-                player.style.setProperty('width','100vw','important');
-                player.style.setProperty('height','100vh','important');
-                player.querySelectorAll('iframe,video').forEach(function(media){
-                    media.style.setProperty('width','100%','important');
-                    media.style.setProperty('height','100%','important');
+                // A WebView inside a scrolling Compose column can report a zero
+                // layout viewport for 100vh. Size against the measured view instead.
+                function set(node,styles) {
+                    if (!node) return;
+                    Object.keys(styles).forEach(function(key) {
+                        if (node.style.getPropertyValue(key)!==styles[key] ||
+                            node.style.getPropertyPriority(key)!=='important') {
+                            node.style.setProperty(key,styles[key],'important');
+                        }
+                    });
+                }
+                var base={margin:'0px',padding:'0px',width:'100%',height:'100%',overflow:'hidden',background:'black'};
+                set(document.documentElement,base);
+                set(document.body,base);
+                var ancestor=player.parentElement;
+                while(ancestor && ancestor!==document.documentElement) {
+                    set(ancestor,{transform:'none','max-height':'none','min-height':'0px',overflow:'visible',position:'static'});
+                    ancestor=ancestor.parentElement;
+                }
+                var fill={position:'fixed',top:'0px',left:'0px',width:'${width}px',height:'${height}px',
+                    margin:'0px',padding:'0px',border:'0px','z-index':'10000','box-sizing':'border-box',
+                    'max-width':'none','max-height':'none',background:'black'};
+                set(player,fill);
+                set(player.querySelector('#playtop'),{display:'none'});
+                var buffer=player.querySelector('iframe#buffer');
+                if(buffer && buffer.contentDocument && buffer.contentDocument.URL==='about:blank'){
+                    set(buffer,{display:'none'});
+                }
+                var frame=player.querySelector('#playleft iframe[src]:not(#buffer)');
+                if(frame) set(frame,fill);
+                else player.querySelectorAll('iframe:not(#buffer),video').forEach(function(media){
+                    set(media,{width:'100%',height:'100%'});
                 });
+                window.scrollTo(0,0);
                 return true;
             })()""".trimIndent(),
             null
@@ -2087,32 +2175,10 @@ private class SitePlayerWebViewClient(
     }
 }
 
-private fun redactPlayerDiagnosticUrl(value: String): String = runCatching {
-    val uri = android.net.Uri.parse(value)
-    uri.buildUpon().clearQuery().fragment(null).build().toString()
-}.getOrDefault(value.substringBefore('?').substringBefore('#'))
-
-private class SitePlayerFrameBridge(
-    private val episodeUrl: String,
-    private val onPlayerFrameFound: (String) -> Unit,
-    private val onPlayerContainerFound: () -> Unit
-) {
-    @JavascriptInterface
-    fun onFrame(candidate: String?) {
-        val playerUrl = visibleProviderPlayerUrl(candidate, episodeUrl)
-        playerUrl?.let(onPlayerFrameFound)
-    }
-
-    @JavascriptInterface
-    fun onPlayerContainer() {
-        onPlayerContainerFound()
-    }
-}
-
 private class SitePlayerWebChromeClient(
     private val context: android.content.Context,
     private val episodeUrl: String,
-    private val onPlayerFrameFound: (String) -> Unit
+    private val onInsecureFrame: () -> Unit
 ) : android.webkit.WebChromeClient() {
     override fun onShowCustomView(
         view: android.view.View,
@@ -2134,11 +2200,10 @@ private class SitePlayerWebChromeClient(
     }
 
     override fun onConsoleMessage(message: ConsoleMessage): Boolean {
-        val prefix = "__LOVELY_PLAYER_FRAME__"
-        val candidate = message.message().removePrefix(prefix).takeIf { message.message().startsWith(prefix) }
-        val playerUrl = visibleProviderPlayerUrl(candidate, episodeUrl)
-        if (playerUrl != null) onPlayerFrameFound(playerUrl)
-        return super.onConsoleMessage(message)
+        if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR &&
+            blockedPlayerFrame(message.message(), episodeUrl)) onInsecureFrame()
+        // Provider diagnostics can include a signed URL or query. Never send them to logcat.
+        return true
     }
 }
 
