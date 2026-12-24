@@ -1,5 +1,11 @@
 # Project Memory
 
+## 2026-12-24 — 0.10.5（138）本地签名版
+
+- [版本与安装包](docs/releases/v0.10.5.md)和[测试范围](../docs/optimization/0.10.5/verification.md)。营地、书架、追剧和足迹使用同一套浏览主题。正文保留纸色与独立夜读。沿用书源、剧源、观看记录、书签与导入。原生全屏带退出、等比铺满、手动缩放和还原。继续隐藏有声入口。
+- 从 HTTPS 跳转逐站发现片库，www.88ystv.net 只作备用起点。旧入口与缓存、HTTPS 主机身份、独立 DNS 和拒绝重试策略见[连接回归](../docs/optimization/0.10.5/network.md)。模拟器搜剧和选集成功，但同一集六条网页线路未确认起播。家庭网络现场结果仍待核实。
+- 本机根目录为 138 的 Debug 与 Release。没有发布或推送 138，137 本地文件已归档。
+
 ## 2026-12-19 — 0.10.4（137）正式发布
 
 - [GitHub Latest](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.10.4%2B137) 和[直接下载](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/download/v0.10.4%2B137/lovely-camp-v0.10.4.apk)已匿名访问。[签名、摘要、发布提交与实测](docs/releases/v0.10.4.md)。标签 v0.10.4+137 指向 `f7eb6b006bf5ef3c8ad6b6c18c8ef10d3ae67798`。下载 SHA-256 为 `73b4e12b15ceef180bc8c9749be5e072789ab9571f41cc2a8bfae27d0bc774e4`。原证书和 10 张启动图复核通过，继续隐藏有声入口。

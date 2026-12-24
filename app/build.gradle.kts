@@ -22,8 +22,8 @@ android {
         applicationId = "com.lovelyreader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 137
-        versionName = "0.10.4"
+        versionCode = 138
+        versionName = "0.10.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -101,6 +101,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling:1.7.5")
 
     implementation("org.json:json:20231013")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

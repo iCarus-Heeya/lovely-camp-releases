@@ -5,6 +5,9 @@ import com.lovelyreader.domain.Book
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import kotlinx.coroutines.flow.first
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -55,7 +58,7 @@ internal fun pageHighlights(text: String, query: String): AnnotatedString {
 internal fun CampSheet(title:String, dark:Boolean, close:()->Unit, content:@Composable ColumnScope.()->Unit) {
     val ink=if(dark) Cloud else Pine
     val accent=if(dark) Gold else Jade
-    ModalBottomSheet(onDismissRequest=close,containerColor=if(dark) Color(0xFF211E29) else Rice,
+    ModalBottomSheet(onDismissRequest=close,containerColor=if(dark) CampPanel else Rice,
         contentColor=ink, sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),
         dragHandle=null) {
         SheetContrast(darkHeader=dark,darkSheet=dark)
@@ -200,14 +203,15 @@ internal fun ChapterOpener(title: String, chapter: String, ink: androidx.compose
 @Composable
 internal fun ReaderEntry(
     book: Book, message: String, onBack: () -> Unit, readerBackground: androidx.compose.ui.graphics.Color,
-    readerTextColor: androidx.compose.ui.graphics.Color, modifier: Modifier, onRetry: (() -> Unit)? = null
+    readerTextColor: androidx.compose.ui.graphics.Color, modifier: Modifier, onRetry: (() -> Unit)? = null, reserveJacket: Boolean = false
 ) {
     BoxWithConstraints(modifier.background(readerBackground).safeDrawingPadding()) {
         val compact = maxHeight < 460.dp
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=26.dp,vertical=48.dp),
             horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
             if (!compact) {
-                Binding(book, Modifier.width(123.dp).aspectRatio(.72f))
+                if (reserveJacket) Spacer(Modifier.width(123.dp).aspectRatio(.72f))
+                else Binding(book, Modifier.width(123.dp).aspectRatio(.72f))
                 Spacer(Modifier.height(22.dp))
             }
             Word(book.title,23,readerTextColor,lines=3,center=true,bold=true)
@@ -228,28 +232,47 @@ internal fun ReaderEntry(
     }
 }
 
-/** The binding pivots about its spine as soon as the first pages are ready.
- * No timer blocks reading, gestures or back. Never replay on repagination. */
+/** Carry the selected cover to the page without retaining the previous screen.
+ * The pager is live beneath the visual layer, including during a quick back gesture. */
 @Composable
-internal fun ReaderReveal(book: Book, paper: androidx.compose.ui.graphics.Color) {
-    var complete by remember(book.id) { mutableStateOf(false) }
-    if (complete) return
-    val amount = remember(book.id) { androidx.compose.animation.core.Animatable(0f) }
-    LaunchedEffect(amount) {
-        amount.animateTo(1f, androidx.compose.animation.core.tween(380,easing=CampEase))
-        complete = true
+internal fun ReaderReveal(book: Book, paper: Color, ready: Boolean, finished: () -> Unit) {
+    val start = rememberArtStart("book:"+book.id)
+    val arrive = remember(book.id) { Animatable(if (start == null) 1f else 0f) }
+    val turn = remember(book.id) { Animatable(0f) }
+    val hasText by rememberUpdatedState(ready)
+    var center by remember(book.id) { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(book.id) {
+        if (start != null) arrive.animateTo(1f, tween(190,easing=CampEase))
+        snapshotFlow { hasText }.first { it }
+        turn.animateTo(1f, tween(295,easing=CampEase))
+        finished()
     }
-    Box(Modifier.fillMaxSize().clearAndSetSemantics {}
-        .graphicsLayer { alpha = (1f - amount.value * 1.12f).coerceAtLeast(0f) }
-        .background(paper),contentAlignment=Alignment.Center) {
-        Binding(book, Modifier.width(123.dp).aspectRatio(.72f).graphicsLayer {
-            transformOrigin = TransformOrigin(0f,.5f)
-            cameraDistance = 13f * density
-            rotationY = -87f * amount.value
-            scaleX = 1f + amount.value * .18f
-            scaleY = scaleX
-            translationX = -55.dp.toPx() * amount.value
-            translationY = -40.dp.toPx()
-        })
+    BoxWithConstraints(Modifier.fillMaxSize().clearAndSetSemantics {}
+        .onGloballyPositioned { center = it.boundsInWindow().center }
+        .drawWithCache {
+            onDrawBehind {
+                val offset = 1f-turn.value
+                if (hasText && offset > 0f) drawRect(paper,alpha=offset)
+            }
+        }, contentAlignment=Alignment.Center) {
+        if(maxHeight>=460.dp) {
+            Binding(book, Modifier.width(123.dp).aspectRatio(.72f).graphicsLayer {
+                val lift = 1f-arrive.value
+                val angle = turn.value
+                val anchor = center
+                val dx = if(start!=null && anchor!=null) start.center.x-anchor.x else 0f
+                val dy = if(start!=null && anchor!=null) start.center.y-anchor.y else 0f
+                val from = if(start==null) 1f else (start.width/size.width).coerceIn(.22f,2.1f)
+                transformOrigin = TransformOrigin(.5f*(1f-angle),.5f)
+                cameraDistance = 14f*density
+                rotationY = -86f*angle
+                rotationZ = -4f*lift*(1f-lift)
+                scaleX = 1f+(from-1f)*lift+.12f*angle
+                scaleY = scaleX
+                translationX = dx*lift-38.dp.toPx()*angle
+                translationY = dy*lift-55.dp.toPx()*arrive.value
+                alpha = if (anchor==null) 0f else (1f-angle*1.08f).coerceIn(0f,1f)
+            })
+        }
     }
 }

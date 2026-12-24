@@ -12,6 +12,24 @@ class DefaultVideoSiteAdapterTest {
     private val root = VideoSiteRoot("https://video.example", validatedAtMillis = 1)
 
     @Test
+    fun `a search field is submitted only to its own visible form after a move`() = runTest {
+        val expected = FormRequest("${root.url}/new-search", mapOf("wd" to "drama"))
+        val fetcher = FakePageFetcher(
+            responses = mapOf(root.url to """
+                <form action="/login"><input name="account"></form>
+                <form action="/ignore" hidden><input name="q"></form>
+                <form action="https://other.example/"><input name="q"></form>
+                <form method="POST" action="/new-search">
+                    <input name="flag"><div><input type="text" name="wd"></div>
+                </form>
+            """.trimIndent()),
+            formResponses = mapOf(expected to "<p>0 results</p>")
+        )
+        DefaultVideoSiteAdapter(fetcher).search(root, "drama")
+        assertEquals(listOf(expected), fetcher.formRequests)
+    }
+
+    @Test
     fun `search diagnostics distinguish an unrecognised form from an empty result`() = runTest {
         val events = mutableListOf<String>()
         val noFormFetcher = FakePageFetcher(mapOf(root.url to "<html><body>Unavailable</body></html>"))

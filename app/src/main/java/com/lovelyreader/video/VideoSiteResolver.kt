@@ -1,9 +1,13 @@
 package com.lovelyreader.video
 
 import java.net.URI
+import kotlinx.coroutines.CancellationException
 
 interface VideoPageFetcher {
     suspend fun get(url: String): String
+
+    suspend fun catalogueHop(url: String): CatalogueHop = CatalogueHop.Page(get(url))
+    fun acceptCatalogue(url: String, html: String) = Unit
 
     /** Optional independent routes for an interactive search; other fetchers retain their old behavior. */
     fun searchRoutes(): VideoSearchRoutes? = null
@@ -29,37 +33,92 @@ class VideoSiteResolver(
     private val rootStore: VideoRootStore,
     private val clock: () -> Long = System::currentTimeMillis
 ) {
-    suspend fun resolve(entryUrl: String = DEFAULT_ENTRY_URL): VideoRootResolution {
-        val cachedRoot = rootStore.load()?.takeIf(::isAllowedCachedRoot)
+    suspend fun resolve(entryUrl: String = DEFAULT_ENTRY_URL): VideoRootResolution =
+        kotlinx.coroutines.withTimeoutOrNull(18_000L) { resolveWithinBudget(entryUrl) }
+            ?: cachedOrBootstrap(rootStore.load()?.takeIf(::isAllowedCachedRoot), "片源地址刷新超时。")
+
+    private suspend fun resolveWithinBudget(entryUrl: String): VideoRootResolution {
+        val cached = rootStore.load()?.takeIf(::isAllowedCachedRoot)
         val entry = parseHttpsUrl(entryUrl)
-            ?: return cachedOrUnavailable(cachedRoot, "片源地址格式无效。")
+            ?: return cachedOrUnavailable(cached, "片源地址格式无效。")
         val entryHost = entry.host
-            ?: return cachedOrUnavailable(cachedRoot, "片源地址格式无效。")
-
-        val entryPage = runCatching { pageFetcher.get(entry.toString()) }
-            .getOrElse { return cachedOrBootstrap(cachedRoot, "暂时无法连接片源地址。") }
-        val candidateUrl = extractAnchors(entryPage)
-            .filter { href -> isAllowedCandidate(href, entryHost) }
-            .firstOrNull()
-            ?.let { candidate ->
-                val url = candidate.toString()
-                runCatching { pageFetcher.get(url) }
-                    .getOrNull()
-                    ?.takeIf(::isCataloguePage)
-                    ?.let { url }
+        val entryPage = try {
+            pageFetcher.get(entry.toString())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val candidate = entryPage?.let { page ->
+            extractAnchors(page).firstOrNull { isAllowedCandidate(it, entryHost) }
+        }
+        // One observed provider link only. Later links on an announcement page
+        // can be app downloads or DNS instructions, not fallback catalogues.
+        val seen = mutableSetOf<String>()
+        var transportFailure = entryPage == null
+        suspend fun follow(start: URI): VideoSiteRoot? {
+            var current = start
+            for (hop in 0..MAX_REDIRECTS) {
+                if (!isAllowedCandidate(current, entryHost)) return null
+                val host = current.host.lowercase()
+                val path = current.rawPath.orEmpty().ifEmpty { "/" }
+                if (seen.size >= 9 || !seen.add(host + path)) return null
+                val url = current.toString()
+                val step = try {
+                    pageFetcher.catalogueHop(url)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: java.io.IOException) {
+                    transportFailure = true
+                    return null
+                } catch (_: IllegalArgumentException) {
+                    return null
+                } catch (_: IllegalStateException) {
+                    return null
+                }
+                when (step) {
+                    is CatalogueHop.Page -> {
+                        if (!adapter.hasCatalogueForm(current, step.html)) return null
+                        pageFetcher.acceptCatalogue(url, step.html)
+                        return VideoSiteRoot(url, clock())
+                    }
+                    is CatalogueHop.Redirect -> {
+                        if (hop == MAX_REDIRECTS || step.code !in REDIRECTS) return null
+                        current = resolveCatalogueLink(current, step.location) ?: return null
+                    }
+                }
             }
-            ?: return cachedOrUnavailable(cachedRoot, "片源网站暂时不可用。")
+            return null
+        }
+        fun accept(root: VideoSiteRoot): VideoRootResolution {
+            rootStore.save(root)
+            return VideoRootResolution(root, VideoRootResolutionStatus.RESOLVED, "片源地址已更新。")
+        }
+        candidate?.let { cleanCatalogueUrl(it) }?.let { follow(it) }?.let { return accept(it) }
+        // The last verified address can itself have moved since the previous run.
+        cached?.let { parseHttpsUrl(it.url) }?.let(::cleanCatalogueUrl)?.let { follow(it) }?.let { return accept(it) }
+        if (transportFailure) {
+            follow(URI(BOOTSTRAP_ROOT_URL))?.let { return accept(it) }
+            return cachedOrBootstrap(cached, "暂时无法连接片源地址。")
+        }
+        return cachedOrUnavailable(cached, "片源网站暂时不可用。")
+    }
 
-        val validatedRoot = VideoSiteRoot(
-            url = candidateUrl,
-            validatedAtMillis = clock()
-        )
-        rootStore.save(validatedRoot)
-        return VideoRootResolution(
-            root = validatedRoot,
-            status = VideoRootResolutionStatus.RESOLVED,
-            detail = "片源地址已更新。"
-        )
+    private val adapter by lazy { DefaultVideoSiteAdapter(pageFetcher) }
+
+    private fun resolveCatalogueLink(base: URI, raw: String): URI? {
+        val value = raw.trim()
+        if (value.isBlank() || value.length > 4096 || value.startsWith("///") ||
+            value.any { it == '\\' || it.isISOControl() }) return null
+        val target = runCatching { base.resolve(value).normalize() }.getOrNull() ?: return null
+        return cleanCatalogueUrl(target)
+    }
+
+    // Never carry referral parameters, tokens or fragments to the saved address.
+    // Request exactly what will be reused as the root for subsequent searches.
+    private fun cleanCatalogueUrl(url: URI): URI? {
+        val bare = url.toString().substringBefore('#').substringBefore('?')
+        return parseHttpsUrl(bare)
     }
 
     private fun cachedOrUnavailable(
@@ -94,7 +153,8 @@ class VideoSiteResolver(
     private fun isAllowedCandidate(candidate: URI, entryHost: String): Boolean {
         val host = candidate.host?.lowercase() ?: return false
         return candidate.scheme.equals("https", ignoreCase = true) &&
-            host != entryHost.lowercase() &&
+            candidate.userInfo == null && (candidate.port == -1 || candidate.port == 443) &&
+            isVideoDnsName(host) && host != entryHost.lowercase() &&
             !isRentryHost(host) &&
             !isKnownAppDownloadHost(host)
     }
@@ -102,17 +162,7 @@ class VideoSiteResolver(
     private fun isAllowedCachedRoot(root: VideoSiteRoot): Boolean {
         val rootUrl = parseHttpsUrl(root.url) ?: return false
         val host = rootUrl.host?.lowercase() ?: return false
-        return !isRentryHost(host) && !isKnownAppDownloadHost(host)
-    }
-
-    /** A reachable download announcement is not a usable catalogue root. */
-    private fun isCataloguePage(page: String): Boolean {
-        if (page.isBlank()) return false
-        val hasForm = Regex("""(?is)<form\b[^>]*>""").containsMatchIn(page)
-        val hasSearchInput = Regex(
-            """(?is)<input\b(?=[^>]*\bname\s*=\s*(?:[\"']?(?:wd|q|query|keyword)[\"']?))[^>]*>"""
-        ).containsMatchIn(page)
-        return hasForm && hasSearchInput
+        return isVideoDnsName(host) && !isRentryHost(host) && !isKnownAppDownloadHost(host)
     }
 
     private fun extractAnchors(html: String): Sequence<URI> {
@@ -251,7 +301,8 @@ class VideoSiteResolver(
     private fun parseHttpsUrl(rawUrl: String): URI? {
         return runCatching { URI(rawUrl.trim()) }
             .getOrNull()
-            ?.takeIf { it.isAbsolute && it.host != null && it.scheme.equals("https", ignoreCase = true) }
+            ?.takeIf { it.isAbsolute && it.host != null && it.scheme.equals("https", ignoreCase = true) &&
+                it.userInfo == null && (it.port == -1 || it.port == 443) }
     }
 
     private fun isRentryHost(host: String): Boolean {
@@ -269,7 +320,9 @@ class VideoSiteResolver(
 
     private companion object {
         const val DEFAULT_ENTRY_URL = "https://rentry.la/88ys"
-        const val BOOTSTRAP_ROOT_URL = "https://www.88ystv.com"
+        const val BOOTSTRAP_ROOT_URL = "https://www.88ystv.net"
+        const val MAX_REDIRECTS = 5
+        val REDIRECTS = setOf(301, 302, 303, 307, 308)
         val tagNamePattern = Regex("""[A-Za-z][A-Za-z0-9:-]*""")
         val hiddenStylePattern = Regex("""(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:;|$)""")
         val nonVisibleContentElements = setOf("script", "template")

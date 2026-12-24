@@ -70,22 +70,52 @@ internal fun resumeHint(
 internal fun visibleEpisodes(items:List<VideoEpisode>, reverse:Boolean):List<VideoEpisode> =
     if (reverse) items.asReversed() else items
 
-internal fun filmCredits(value:String):String =
-    value.split(',', '，', '、').map(String::trim).filter(String::isNotEmpty).joinToString("、")
+// Some providers give two playable URLs the very same episode number.
+// Assign labels in source order before applying display order. These suffixes
+// never become part of a provider ID, a checkpoint or a download request.
+internal data class EpisodeMark(val chip: String, val label: String)
+
+internal fun episodeMarks(items: List<VideoEpisode>): Map<String, EpisodeMark> {
+    val groups = items.groupBy { dramaEpisodeDisplayLabel(it.label) }
+    return buildMap {
+        groups.forEach { (number, group) ->
+            if (group.size > 1) group.forEachIndexed { index, episode ->
+                val suffix = if (index < 26) ('A' + index).toString() else "·${index+1}"
+                val short = if (number.length < 6) number + suffix else "$suffix · $number"
+                put(episode.id, EpisodeMark(short, "${episode.label} $suffix"))
+            }
+        }
+    }
+}
+
+internal fun episodeRangeLabel(
+    items: List<VideoEpisode>, start: Int, marks: Map<String, EpisodeMark> = emptyMap()
+): String {
+    fun label(episode: VideoEpisode) = marks[episode.id]?.chip ?: dramaEpisodeDisplayLabel(episode.label)
+    val from = label(items[start])
+    val end = minOf(start+19, items.lastIndex)
+    return if (start == end) from else "$from – ${label(items[end])}"
+}
+
+internal fun filmCredits(value: String): String {
+    val names = value.split(',', '，', '、').map(String::trim).filter(String::isNotEmpty)
+    // Provider teasers can end mid-name. Keep the first three intact in the byline.
+    return names.take(3).joinToString("、") + if (names.size > 3) " 等" else ""
+}
 
 @Composable
-private fun TitleBillboard(title:VideoTitle, episodeCount:Int, resume:Pair<VideoEpisode,Long>?) {
+private fun TitleBillboard(title:VideoTitle, episodeCount:Int, resume:Pair<VideoEpisode,Long>?, marks:Map<String, EpisodeMark>) {
     val compact=LocalConfiguration.current.screenWidthDp<350 || LocalDensity.current.fontScale>1.2f
     val cover=RoundedCornerShape(12.dp)
     Row(Modifier.fillMaxWidth().drawWithCache {
         val c=Offset(size.width*.14f,size.height*.44f)
         val r=size.height*.85f
-        val beam=Brush.radialGradient(listOf(Color(0xFFCE865A).copy(.38f),Color.Transparent),c,r)
+        val beam=Brush.radialGradient(listOf(Gold.copy(.19f),Color.Transparent),c,r)
         onDrawBehind { drawCircle(beam,r,c) }
     }.padding(vertical=8.dp),horizontalArrangement=Arrangement.spacedBy(16.dp),
         verticalAlignment=Alignment.CenterVertically) {
         DramaPoster(title.posterUrl,title.name,Modifier.width(if(compact)92.dp else 110.dp)
-            .aspectRatio(.716f).artLanding(title.id).shadow(12.dp,cover)
+            .aspectRatio(.716f).artOrigin("film:"+title.name).artLanding(title.id,"film:"+title.name).shadow(12.dp,cover)
             .border(.8.dp,Gold.copy(.32f),cover))
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)) {
             val status=title.updateInfo?.takeIf(String::isNotBlank) ?: if(episodeCount>0) "共 $episodeCount 集" else null
@@ -94,12 +124,13 @@ private fun TitleBillboard(title:VideoTitle, episodeCount:Int, resume:Pair<Video
                 Box(Modifier.size(6.dp).background(Gold,CircleShape))
                 Word(status,13,Gold,lines=2,bold=true)
             }
-            Word(title.name,if(compact)21 else 24,Cloud,Modifier.semantics{heading()},lines=4,bold=true)
+            Word(title.name,if(compact || title.name.length>=8)22 else 26,Cloud,
+                Modifier.semantics{heading()},lines=4,brush=true)
             listOfNotNull(title.releaseInfo,title.categoryInfo).filter(String::isNotBlank)
                 .joinToString(" · ").takeIf(String::isNotBlank)?.let { Word(it,14,Cloud,lines=3) }
             title.castInfo?.takeIf(String::isNotBlank)?.let { Word(filmCredits(it),13,Mist,lines=3) }
             if(resume!=null) {
-                Word("上次看到 ${resume.first.label}  ·  ${starClock(resume.second)}",13,Gold,lines=2)
+                Word("上次看到 ${marks[resume.first.id]?.label ?: resume.first.label}  ·  ${starClock(resume.second)}",13,Gold,lines=2)
             }
         }
     }
@@ -153,7 +184,20 @@ internal fun DramaDetailCompactScreen(
     var expanded by rememberSaveable(detailTitle?.id) {mutableStateOf(false)}
     var picking by rememberSaveable(detailTitle?.id) { mutableStateOf(false) }
     var reverse by rememberSaveable(detailTitle?.id) { mutableStateOf(false) }
+    val marks = remember(episodes) { episodeMarks(episodes) }
     val ordered=remember(episodes,reverse) { visibleEpisodes(episodes,reverse) }
+    val grid=androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val scope=rememberCoroutineScope()
+    val still=LocalStill.current
+    val deep by remember(grid) { derivedStateOf { grid.firstVisibleItemIndex > 8 } }
+    val locate:(Int)->Unit = { index ->
+        // Count the measured header cells. Reverse and batch modes keep episode IDs stable.
+        val target = if (index < 0) 0 else (grid.layoutInfo.totalItemsCount - ordered.size + index).coerceAtLeast(0)
+        scope.launch {
+            if (still) grid.scrollToItem(target) else grid.animateScrollToItem(target)
+        }
+        Unit
+    }
     val closeBatch={
         selectedEpisodeIds.toList().forEach(onToggleEpisode)
         batch=false
@@ -163,15 +207,16 @@ internal fun DramaDetailCompactScreen(
     TheaterBackdrop(modifier) {
         Column(Modifier.fillMaxSize()) {
             JournalHeader(if(batch) "选择下载" else "剧集详情",if(batch) closeBatch else onBack,Cloud) {
-                if(detailTitle!=null && !batch && confirmed) Capsule(if(isWatched)"移出想看" else "加入想看",
+                if (deep) Orb(Icons.Outlined.VerticalAlignTop,"回到剧集信息",Gold) { locate(-1) }
+                else if(detailTitle!=null && !batch && confirmed) Capsule(if(isWatched)"移出想看" else "加入想看",
                     if(isWatched)Cloud.copy(.1f) else Gold,if(isWatched) Gold else Cinema,
                     if(isWatched) Icons.Outlined.Bookmark else Icons.Outlined.BookmarkAdd,action=onToggleWatch)
             }
-            LazyVerticalGrid(columns=GridCells.Fixed(compactEpisodeGridColumns()),modifier=Modifier.weight(1f),
+            LazyVerticalGrid(state=grid,columns=GridCells.Fixed(compactEpisodeGridColumns()),modifier=Modifier.weight(1f),
                 contentPadding=PaddingValues(start=16.dp,end=16.dp,top=10.dp,bottom=24.dp),
                 verticalArrangement=Arrangement.spacedBy(9.dp),horizontalArrangement=Arrangement.spacedBy(7.dp)) {
                 if(detailTitle!=null && !batch) item(span={GridItemSpan(maxLineSpan)}) {
-                    TitleBillboard(detailTitle,episodes.size,resume)
+                    TitleBillboard(detailTitle,episodes.size,resume,marks)
                 }
                 if(episodes.isNotEmpty() && !isLoading && !batch) item(span={GridItemSpan(maxLineSpan)}) {
                     val start=resume?.first ?: episodes.first()
@@ -180,7 +225,7 @@ internal fun DramaDetailCompactScreen(
                         val action=when {
                             resume!=null -> "继续看"
                             compact || episodes.size==1 || start.label.length>7 -> "播放"
-                            else -> "播放 " + start.label
+                            else -> "播放 " + (marks[start.id]?.label ?: start.label)
                         }
                         Capsule(action,Gold,Cinema,Icons.Outlined.PlayArrow,Modifier.weight(1f)) { onPlayEpisode(start) }
                         Capsule("下载",Cloud.copy(.09f),Cloud,Icons.Outlined.Download) { batch=true }
@@ -232,13 +277,28 @@ internal fun DramaDetailCompactScreen(
                                 Word(if(reverse)"原序" else "倒序",13,if(reverse)Gold else Mist)
                             }
                         }
+                        if (marks.isNotEmpty()) {
+                            Word("同号剧集按片源顺序标为 A、B…", 12, Mist, lines=2)
+                        }
+                    }
+                }
+                if (ordered.size > 24) item(span={GridItemSpan(maxLineSpan)}) {
+                    LazyRow(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        val last = resume?.let { pair -> ordered.indexOfFirst { it.id==pair.first.id } } ?: -1
+                        if (last >= 0) item { Choice("上次看到",true){ locate(last) } }
+                        items((ordered.size+19)/20) { block ->
+                            val index = block*20
+                            val label=episodeRangeLabel(ordered,index,marks)
+                            Choice(label,false,Modifier.widthIn(max=180.dp)) { locate(index) }
+                        }
                     }
                 }
                 items(ordered,key={it.id}) { episode ->
+                    val mark = marks[episode.id]
                     val chosen=batch && episode.id in selectedEpisodeIds
                     val last = !batch && resume?.first?.id==episode.id
                     val action=dramaEpisodeAction(if(batch)DramaEpisodeTapTarget.Card else DramaEpisodeTapTarget.PlayButton)
-                    val fill by animateColorAsState(if(chosen) Gold else Cloud.copy(.083f),
+                    val fill by animateColorAsState(if(chosen) Gold else if(last) Gold.copy(.14f) else Cloud.copy(.083f),
                         tween(if(LocalStill.current) 0 else 155), label="选择剧集")
                     val motion=if(LocalStill.current) Modifier else Modifier.animateItem(
                         fadeInSpec=null,placementSpec=tween(230,easing=CampEase),fadeOutSpec=null)
@@ -247,13 +307,13 @@ internal fun DramaDetailCompactScreen(
                         .then(if (last) Modifier.border(1.dp,Gold,RoundedCornerShape(13.dp)) else Modifier)
                         .semantics {
                             if(batch) toggleableState=androidx.compose.ui.state.ToggleableState(chosen)
-                            contentDescription=(if(batch)"选择 " else if(last)"继续播放 " else "播放 ")+episode.label
+                            contentDescription=(if(batch)"选择 " else if(last)"继续播放 " else "播放 ")+(mark?.label ?: episode.label)
                         }
                         .campClick(enabled=!submitting,role=if(batch) Role.Checkbox else Role.Button) {when(action){
                             DramaEpisodeAction.OpenPlayer -> onPlayEpisode(episode)
                             DramaEpisodeAction.SelectForDownload -> onToggleEpisode(episode.id)
                         }}.padding(4.dp),contentAlignment=Alignment.Center) {
-                        Word(dramaEpisodeDisplayLabel(episode.label),15,if(chosen) Cinema else if(last) Gold else Cloud,
+                        Word(mark?.chip ?: dramaEpisodeDisplayLabel(episode.label),15,if(chosen) Cinema else if(last) Gold else Cloud,
                             lines=2,bold=chosen || last,center=true)
                         if(chosen) Icon(Icons.Outlined.Check,null,Modifier.align(Alignment.TopEnd).size(12.dp),tint=Cinema)
                     }
@@ -363,7 +423,7 @@ internal fun PlayerStandby(
         val dense = maxHeight < 156.dp || androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.2f
         if(name.isNotEmpty()) {
             key(name, playback.posterUrl) {
-                DramaPoster(playback.posterUrl, name, Modifier.matchParentSize(), hero=true)
+                DramaPoster(playback.posterUrl, name, Modifier.matchParentSize().artLanding("film:"+name), hero=true)
             }
         }
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(

@@ -51,7 +51,17 @@ import org.json.JSONObject
 import java.time.LocalDate
 import kotlin.random.Random
 
-internal data class Pick(val id:String,val title:String,val poster:String,val info:String)
+internal data class Pick(val id:String,val title:String,val poster:String,val info:String,val year:Int?=null)
+
+private val listingYear = Regex("""(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])""")
+
+internal fun exactCatalogueResult(title: String, year: Int, results: List<VideoTitle>): VideoTitle? {
+    val match = results.singleOrNull() ?: return null
+    if (title.isBlank() || !match.name.trim().equals(title.trim(),ignoreCase=true)) return null
+    if (match.detailUrl.isBlank() || match.id.isBlank()) return null
+    val actual = listingYear.findAll(match.releaseInfo.orEmpty()).singleOrNull()?.value?.toIntOrNull()
+    return match.takeIf { actual == year }
+}
 
 private data class DailyPicks(val day: Long, val items: List<Pick>)
 @Volatile private var dailyPicks: DailyPicks? = null
@@ -86,7 +96,7 @@ private fun readPicks(context: android.content.Context, seed: Long): List<Pick> 
                     item.optJSONArray("countries")?.optString(0)?.takeIf{it.isNotBlank()}?.let(::rankingRegionLabel),
                     List(minOf(genres?.length() ?: 0,2)) {rankingGenreLabel(genres!!.getString(it))}
                         .joinToString("、").takeIf{it.isNotEmpty()}).joinToString(" · ")
-                Pick(id,title,"asset://$art",facts)
+                Pick(id,title,"asset://$art",facts,item.optInt("releaseYear").takeIf { it>0 })
             }.distinctBy { it.title }.toList().shuffled(Random(seed)).take(9)
         }
     }.getOrDefault(emptyList())
@@ -98,6 +108,7 @@ internal fun StarFilmFinder(
     onClearSearchHistory:()->Unit, onResumeRecent:(VideoRecentViewing)->Unit,
     onSearch:(String)->Unit, onRetrySearch:()->Unit, onOpenTitle:(VideoTitle)->Unit,
     onOpenDownloads:()->Unit,onOpenRankings:()->Unit,onShowDiagnostics:()->Unit,
+    onPick:(Pick)->Unit, onEdit:()->Unit,
     onBack:()->Unit, listState:LazyListState, modifier:Modifier=Modifier
 ) {
     var input by rememberSaveable(query) {mutableStateOf(query)}
@@ -131,8 +142,8 @@ internal fun StarFilmFinder(
                 Orb(Icons.Outlined.FileDownload,"下载列表",Cloud,onOpenDownloads)
             }
             Box(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=7.dp)) {
-                ExploreField(input,{input=it},"输入剧名",{submit(input)},clear,dark=true,
-                    pending=submitted && search.isLoading, focused={focused=it})
+                ExploreField(input,{onEdit();input=it},"输入剧名",{submit(input)},clear,dark=true,
+                    pending=submitted && search.isLoading, focused={if(it) onEdit();focused=it})
             }
             LazyColumn(state=listState,modifier=Modifier.weight(1f).fillMaxWidth(),
                 contentPadding=PaddingValues(bottom=30.dp)) {
@@ -154,7 +165,12 @@ internal fun StarFilmFinder(
                             }
                             selection.isEmpty() -> ExploreNotice("浏览电影和剧集","从评分榜选一部喜欢的作品","打开榜单",
                                 true,icon=Icons.Outlined.Theaters,click=onOpenRankings)
-                            else -> FilmStage(selection,submit)
+                            else -> FilmStage(selection) { pick ->
+                                input = pick.title
+                                focus.clearFocus()
+                                onPick(pick)
+                                scope.launch { listState.scrollToItem(0) }
+                            }
                         }
                     }
                     dramaHomeAvailabilityMessage(rootStatus)?.let { warning ->
@@ -203,7 +219,7 @@ internal fun StarFilmFinder(
 
 /** The source picker only exists after opening a title, never on a failed search. */
 internal fun finderFailureReason(state:DramaSearchUiState):String = when(state.error) {
-    DramaRequestError.TargetTls -> "无法和片源建立安全连接。可以稍后重试，或先看已下载的剧集。"
+    DramaRequestError.TargetTls -> "无法验证片源的安全连接。试试切换网络后重新搜索，或先看已下载的剧集。"
     DramaRequestError.Network -> "暂时连不上片源。检查网络后，可以用原来的剧名重试。"
     else -> state.message.ifBlank { "片源暂时无法读取，请稍后重试。" }
 }
@@ -250,7 +266,7 @@ private fun SearchRecovery(state:DramaSearchUiState,retry:()->Unit,diagnostics:(
 }
 
 @Composable
-private fun FilmStage(films:List<Pick>,submit:(String)->Unit) {
+private fun FilmStage(films:List<Pick>,submit:(Pick)->Unit) {
     val still = LocalStill.current
     val pager=rememberPagerState(initialPage=films.size/2) {films.size}
     val selected=films[pager.currentPage]
@@ -286,17 +302,18 @@ private fun FilmStage(films:List<Pick>,submit:(String)->Unit) {
                 alpha=1f-.52f*amount
             }.shadow(12.dp,CardForm).clip(CardForm).background(Wine).border(.9.dp,Gold.copy(.46f),CardForm)
                 .campClick(label=if(i==pager.currentPage)"搜这部" else "选中${film.title}") {
-                    if(i==pager.currentPage) submit(film.title) else scope.launch{pager.goTo(i,still)}
+                    if(i==pager.currentPage) submit(film) else scope.launch{pager.goTo(i,still)}
                 }) { RankingPoster(film.poster,film.title,Modifier.fillMaxSize(),ContentScale.Crop) }
         }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal=20.dp),horizontalAlignment=Alignment.CenterHorizontally,
         verticalArrangement=Arrangement.spacedBy(7.dp)){
         PageBeads(pager,Gold,Cloud.copy(.29f),Modifier.padding(vertical=1.dp))
-        Word(selected.title,22,Cloud,Modifier.campScene(selected.id,animateInitial=false),lines=2,bold=true,center=true)
+        Word(selected.title,25,Cloud,Modifier.campScene(selected.id,animateInitial=false)
+            .campClick("搜这部") { submit(selected) },lines=2,brush=true,center=true)
         if(selected.info.isNotBlank())Word(selected.info,13,Mist,lines=2,center=true)
         Capsule("搜这部",Gold,Cinema,Icons.Outlined.Search,Modifier.padding(top=5.dp,bottom=11.dp).width(136.dp)){
-            submit(selected.title)
+            submit(selected)
         }
     }
 }

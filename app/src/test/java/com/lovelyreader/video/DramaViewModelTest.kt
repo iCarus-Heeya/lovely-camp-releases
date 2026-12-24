@@ -887,6 +887,40 @@ class DramaViewModelTest {
         assertEquals(null, viewModel.selectedTitle.value.error)
     }
 
+    @Test fun searchDiscoversOneMoveWithoutDuplicatingHistoryOrReplayingToUnverifiedRoots() = runTest {
+        val old = VideoSiteRoot("https://former.example", 1)
+        val fresh = VideoSiteRoot("https://next.example", 2)
+        val page = fresh.url + "/title/1"
+        val title = VideoTitle(page, "A", page)
+        for (verified in listOf(true, false)) {
+            var refreshes = 0
+            val roots = mutableListOf<String>()
+            val library = FakeLibrary()
+            val resolver = DramaRootResolver {
+                val initial = refreshes++ == 0
+                VideoRootResolution(if (initial) old else fresh,
+                    if (verified || initial) VideoRootResolutionStatus.RESOLVED
+                    else VideoRootResolutionStatus.USING_CACHED_ROOT, "ok")
+            }
+            val adapter = object : VideoSiteAdapter by FakeAdapter(VideoTitleDetail(title, emptyList()), emptyMap()) {
+                override suspend fun search(root: VideoSiteRoot, query: String): List<VideoTitle> {
+                    roots.add(root.url)
+                    if (root == old) throw IllegalArgumentException("redirect")
+                    return listOf(title)
+                }
+            }
+            val vm = DramaViewModel(resolver, adapter, library, FakeDownloadEnqueuer(), this)
+            advanceUntilIdle()
+            vm.search("A")
+            advanceUntilIdle()
+            assertEquals(listOf("A"), library.recordedSearchQueries)
+            assertEquals(2, refreshes)
+            assertEquals(if (verified) listOf(old.url, fresh.url) else listOf(old.url), roots)
+            assertEquals(if (verified) fresh else old, vm.rootStatus.value.root)
+            assertEquals(if (verified) listOf(title) else emptyList<VideoTitle>(), vm.searchResults.value.results)
+        }
+    }
+
     private class FakeResolver(private val resolution: VideoRootResolution) : DramaRootResolver {
         override suspend fun resolve(): VideoRootResolution = resolution
     }

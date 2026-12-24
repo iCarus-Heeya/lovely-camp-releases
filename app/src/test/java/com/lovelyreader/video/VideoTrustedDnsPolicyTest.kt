@@ -9,7 +9,6 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import javax.net.ssl.SSLContext
 
 class VideoTrustedDnsPolicyTest {
     @Test
@@ -183,22 +182,14 @@ class VideoTrustedDnsPolicyTest {
     }
 
     @Test
-    fun `trusted connection rewrites only the transport address while retaining the request host`() {
-        val original = URL("https://www.88ystv.com/resolve?name=example.com&type=A")
-        val direct = trustedAddressUrl(original, InetAddress.getByName("23.224.113.227"))
-
-        assertEquals("23.224.113.227", direct.host)
-        assertEquals(original.path, direct.path)
-        assertEquals(original.query, direct.query)
-    }
-
-    @Test
-    fun `trusted connection brackets IPv6 transport addresses`() {
-        val original = URL("https://www.88ystv.com/")
-        val direct = trustedAddressUrl(original, InetAddress.getByName("2001:db8::1"))
-
-        assertTrue(direct.host.contains(":"))
-        assertTrue(direct.authority.startsWith("[") && direct.authority.endsWith("]"))
+    fun `route answers bind to the requested name and exclude rejected or duplicate addresses`() {
+        val host = "film.example"
+        val good = InetAddress.getByName("23.224.113.227")
+        val local = InetAddress.getByName("127.0.0.1")
+        val route = VideoRouteDns(host,listOf(local,good,good))
+        assertEquals(listOf(good),route.lookup("FILM.example"))
+        assertTrue(runCatching { route.lookup("other.example") }.exceptionOrNull() is java.net.UnknownHostException)
+        assertTrue(runCatching { VideoRouteDns(host,listOf(local)).lookup(host) }.isFailure)
     }
 
     @Test
@@ -209,13 +200,17 @@ class VideoTrustedDnsPolicyTest {
     }
 
     @Test
-    fun `trusted target transport prefers TLS 1 2 for legacy provider compatibility`() {
-        val socket = SSLContext.getDefault().socketFactory.createSocket() as javax.net.ssl.SSLSocket
-
-        configureTrustedVideoTlsSocket(socket)
-
-        assertEquals(listOf("TLSv1.2"), socket.enabledProtocols.toList())
-        socket.close()
+    fun `the selected address never replaces the request hostname or enables redirects`() {
+        val target = URL("https://film.example/search/?q=test")
+        val sample = listOf(InetAddress.getByName("23.224.113.227"))
+        val sockets = javax.net.SocketFactory.getDefault()
+        val c = VideoAddressConnection(target, target.host, sample, sockets)
+        assertEquals(target.toString(),c.url.toString())
+        assertEquals(false,c.instanceFollowRedirects)
+        assertTrue(runCatching { VideoAddressConnection(target, "other.example", sample, sockets) }.isFailure)
+        assertTrue(runCatching { VideoAddressConnection(URL("https://127.0.0.1/"),"127.0.0.1",sample,sockets) }.isFailure)
+        c.disconnect()
+        assertTrue(runCatching { c.responseCode }.isFailure)
     }
 
     @Test
@@ -227,6 +222,22 @@ class VideoTrustedDnsPolicyTest {
             failed = true
         }
         assertTrue(failed)
+    }
+
+    @Test
+    fun `catalogue hop reads one location without automatically sending a second request`() = kotlinx.coroutines.test.runTest {
+        val origin = URL("https://old.example/")
+        val c = object : HttpURLConnection(origin) {
+            var released = false
+            override fun disconnect() { released = true }
+            override fun usingProxy() = false
+            override fun connect() = Unit
+            override fun getResponseCode() = 301
+            override fun getHeaderField(name: String?) = if(name == "Location") "https://new.example/" else null
+        }
+        assertEquals(CatalogueHop.Redirect(301,"https://new.example/"),catalogueRequest(c))
+        assertTrue(c.released)
+        assertEquals(false,c.instanceFollowRedirects)
     }
 
     private class RecordingHttpURLConnection(url: URL) : HttpURLConnection(url) {

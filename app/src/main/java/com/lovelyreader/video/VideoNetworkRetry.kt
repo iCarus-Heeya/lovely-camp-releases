@@ -1,6 +1,8 @@
 package com.lovelyreader.video
 
-import java.io.IOException
+import java.security.cert.CertificateException
+import java.security.cert.CertPathValidatorException
+import javax.net.ssl.SSLPeerUnverifiedException
 import com.lovelyreader.network.NetworkRetryPolicy
 import com.lovelyreader.network.isTransientNetworkFailure
 import com.lovelyreader.network.retryNetwork
@@ -24,6 +26,7 @@ internal suspend fun <T> retryVideoPageRequest(
         onRetry = { attempt, _, error ->
             onRetry(attempt, error)
         },
+        retryable = { error -> isTransientVideoNetworkFailure(error) && !isVideoPeerIdentityFailure(error) },
         wait = wait
     )
 }
@@ -35,3 +38,10 @@ internal suspend fun <T> retryVideoPageRequest(
  */
 internal fun isTransientVideoNetworkFailure(error: Throwable): Boolean =
     isTransientNetworkFailure(error)
+
+// The other DNS route can still be used. Retrying the same failed identity
+// on the same route wastes the search budget and cannot validate a certificate.
+internal fun isVideoPeerIdentityFailure(error: Throwable): Boolean =
+    generateSequence(error) { it.cause }.any {
+        it is SSLPeerUnverifiedException || it is CertificateException || it is CertPathValidatorException
+    }

@@ -21,6 +21,9 @@ class DefaultVideoSiteAdapter(
 ) : VideoSiteAdapter {
     private val searchAttempts = VideoSearchAttemptRunner()
 
+    internal fun hasCatalogueForm(root: URI, html: String): Boolean =
+        searchRequest(root, parse(html)) != null
+
     override suspend fun search(root: VideoSiteRoot, query: String): List<VideoTitle> {
         val rootUrl = validRoot(root) ?: return emptyList()
         val trimmedQuery = query.trim()
@@ -283,22 +286,28 @@ class DefaultVideoSiteAdapter(
     }
 
     private fun searchRequest(root: URI, document: ParsedDocument): SearchRequest? {
-        val form = document.tags.firstOrNull { tag ->
-            tag.name == "form" && tag.visible && tag.attributes["method"].orEmpty().let { method ->
-                method.isBlank() || method.equals("get", ignoreCase = true) || method.equals("post", ignoreCase = true)
+        // Match an input to its own visible form. The first form on a moved
+        // catalogue can be a login form, newsletter, or an external widget.
+        for (input in document.tags) {
+            if (!input.visible || input.name != "input") continue
+            val form = input.form ?: continue
+            val fields = input.attributes
+            if ("disabled" in fields || "readonly" in fields || "disabled" in form) continue
+            if ("form" in fields && (fields["form"].isNullOrBlank() || fields["form"] != form["id"])) continue
+            val name = fields["name"]?.takeUnless { it.isBlank() } ?: continue
+            val type = fields["type"].orEmpty().trim().lowercase()
+            if (type != "search" && (type.isNotEmpty() && type != "text" ||
+                    name.lowercase() !in searchParameters)) continue
+            val method = when (form["method"].orEmpty().trim().lowercase()) {
+                "", "get" -> SearchMethod.GET
+                "post" -> SearchMethod.POST
+                else -> continue
             }
-        } ?: return null
-        val action = rootBoundUrl(root, form.attributes["action"] ?: root.toString()) ?: return null
-        val input = document.tags.firstOrNull { tag ->
-            tag.visible && tag.name == "input" &&
-                tag.attributes["name"].orEmpty().isNotBlank() &&
-                tag.attributes["type"].orEmpty().let { type -> type.isBlank() || type.equals("search", true) || type.equals("text", true) }
-        } ?: return null
-        return SearchRequest(
-            action,
-            input.attributes.getValue("name"),
-            if (form.attributes["method"].equals("post", ignoreCase = true)) SearchMethod.POST else SearchMethod.GET
-        )
+            val target = form["action"]?.takeIf { it.isNotBlank() } ?: root.toString()
+            val action = rootBoundUrl(root, target) ?: continue
+            return SearchRequest(action, name, method)
+        }
+        return null
     }
 
     private fun appendQuery(action: URI, parameter: String, query: String): URI? = runCatching {
@@ -562,13 +571,14 @@ class DefaultVideoSiteAdapter(
         val attributes = parseAttributes(normalized.drop(nameMatch.range.last + 1))
         val visible = (elements.lastOrNull()?.visible ?: true) &&
             !isHidden(attributes) && name !in hiddenContentTags
-        if (visible) tags += HtmlTag(name, attributes, true)
+        val form = if (name == "form") attributes else elements.lastOrNull()?.form
+        if (visible) tags += HtmlTag(name, attributes, true, form)
         val anchor = if (name == "a" && visible) {
             attributes["href"]?.let(::decodeEntities)?.let { href -> HtmlAnchorBuilder(href, attributes) }
         } else {
             null
         }
-        elements += Element(name, visible, anchor)
+        elements += Element(name, visible, anchor, form)
         if (selfClosing || name in voidElements) closeElement(name, elements, anchors)
     }
 
@@ -621,16 +631,23 @@ class DefaultVideoSiteAdapter(
         val updateInfo: String? = null
     )
     private data class ParsedDocument(val tags: List<HtmlTag>, val anchors: List<HtmlAnchor>, val visibleText: String)
-    private data class HtmlTag(val name: String, val attributes: Map<String, String>, val visible: Boolean, val text: String = "")
+    private data class HtmlTag(
+        val name: String, val attributes: Map<String, String>, val visible: Boolean,
+        val form: Map<String, String>?, val text: String = ""
+    )
     private data class HtmlAnchor(val href: String, val attributes: Map<String, String>, val text: String)
     private data class HtmlAnchorBuilder(val href: String, val attributes: Map<String, String>, val text: StringBuilder = StringBuilder())
-    private data class Element(val name: String, val visible: Boolean, val anchor: HtmlAnchorBuilder?)
+    private data class Element(
+        val name: String, val visible: Boolean, val anchor: HtmlAnchorBuilder?,
+        val form: Map<String, String>?
+    )
 
     private companion object {
         const val PRIMARY_SEARCH_BUDGET_MILLIS = 10_000L
         const val TRUSTED_SEARCH_BUDGET_MILLIS = 17_000L
         val tagNamePattern = Regex("""[A-Za-z][A-Za-z0-9:-]*""")
         val attributePattern = Regex("""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
+        val searchParameters = setOf("wd", "q", "query", "keyword", "keywords", "search", "searchword")
         val titleClassTokens = setOf("title", "video-title", "movie-title", "drama-title")
         val sourceClassTokens = setOf("source", "video-source", "play-source")
         val episodeClassTokens = setOf("episode", "video-episode", "play-episode")

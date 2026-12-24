@@ -44,12 +44,12 @@ import kotlin.math.*
 
 
 internal val Moss = Color(0xFF516B62)
-internal val Wine = Color(0xFF211D28)
+internal val Wine = CampPanel
 internal val Silk = Color(0xFFF4EFE2)
 
 @Composable
 internal fun JournalHeader(
-    title: String, back: () -> Unit, ink: Color = Pine,
+    title: String, back: () -> Unit, ink: Color = Cloud,
     modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}
 ) {
     Row(modifier.fillMaxWidth().heightIn(min=56.dp).padding(horizontal=12.dp),
@@ -63,13 +63,13 @@ internal fun JournalHeader(
 }
 
 @Composable
-internal fun Horizon(modifier: Modifier, evening: Boolean = false) {
+internal fun Horizon(modifier: Modifier, evening: Boolean = true) {
     Box(modifier.clipToBounds()) {
         SceneryImage(if (evening) R.drawable.star_camp else R.drawable.star_sun,
             modifier=Modifier.matchParentSize(),contentScale=ContentScale.Crop,
             alignment=BiasAlignment(0f,if(evening) .03f else .25f))
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-            0f to NightSky.copy(.64f),.46f to NightSky.copy(.01f),.84f to NightSky.copy(.07f),
+            0f to NightSky.copy(.88f),.46f to NightSky.copy(.09f),.84f to NightSky.copy(.07f),
             1f to NightSky.copy(.4f))))
     }
 }
@@ -80,8 +80,8 @@ internal fun ExploreField(
     dark: Boolean = false, pending: Boolean = false, leading: (@Composable () -> Unit)? = null,
     focused: (Boolean) -> Unit = {}
 ) {
-    val ink=if(dark) Cloud else Pine
-    val accent=if(dark) Gold else Jade
+    val ink=Cloud
+    val accent=Gold
     val manager=LocalFocusManager.current
     val request=remember { FocusRequester() }
     var active by remember { mutableStateOf(false) }
@@ -94,8 +94,7 @@ internal fun ExploreField(
     }
     val still = LocalStill.current
     val ring = animateFloatAsState(if (active) 1f else 0f, tween(if(still) 0 else 175),label="搜索焦点")
-    Row(Modifier.fillMaxWidth().shadow(if(dark) 3.dp else 8.dp, CircleShape)
-        .background(if (dark) Color(0xFF292530) else Color(0xFFFFFEF9), CircleShape)
+    Row(Modifier.fillMaxWidth().background(CampRaised, CircleShape)
         .drawWithContent {
             drawContent()
             val edge = (.8f + ring.value).dp.toPx()
@@ -131,20 +130,20 @@ internal fun ExploreField(
             Icon(Icons.Outlined.Close,"清空输入",Modifier.size(18.dp),tint=ink.copy(.66f))
         }
         IconButton(onClick=go,enabled=!pending,modifier=Modifier.size(44.dp).background(accent,CircleShape)) {
-            if(pending && !still) CircularProgressIndicator(Modifier.size(19.dp).semantics { contentDescription="正在搜索" },strokeWidth=2.dp,color=if(dark) Cinema else Cloud)
-            else if(pending) Icon(Icons.Outlined.HourglassTop,"正在搜索",tint=if(dark) Cinema else Cloud)
-            else Icon(Icons.Outlined.Search,if(dark)"开始找剧" else "开始搜索",tint=if(dark) Cinema else Cloud)
+            if(pending && !still) CircularProgressIndicator(Modifier.size(19.dp).semantics { contentDescription="正在搜索" },strokeWidth=2.dp,color=NightSky)
+            else if(pending) Icon(Icons.Outlined.HourglassTop,"正在搜索",tint=NightSky)
+            else Icon(Icons.Outlined.Search,if(dark)"开始找剧" else "开始搜索",tint=NightSky)
         }
     }
 }
 
 @Composable
-internal fun Choice(label: String, selected: Boolean, dark: Boolean = false, modifier: Modifier = Modifier,
+internal fun Choice(label: String, selected: Boolean, modifier: Modifier = Modifier,
                     choose: () -> Unit) {
-    val ink = if (dark) Gold else Jade
+    val ink = Gold
     val duration=if(LocalStill.current) 0 else 155
-    val bg by animateColorAsState(if(selected) ink else if (dark) Cloud.copy(.085f) else Pine.copy(.062f),tween(duration),label="筛选底色")
-    val fg by animateColorAsState(if(selected) (if(dark) Cinema else Cloud) else (if(dark) Cloud else Pine),
+    val bg by animateColorAsState(if(selected) ink else Cloud.copy(.085f),tween(duration),label="筛选底色")
+    val fg by animateColorAsState(if(selected) NightSky else Cloud,
         tween(duration),label="筛选文字")
     Box(modifier.heightIn(min=48.dp).selectableChoice(selected,choose),contentAlignment=Alignment.Center) {
         Word(label,14,fg,
@@ -157,14 +156,14 @@ private fun Modifier.selectableChoice(isSelected: Boolean, choose: () -> Unit) =
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun RecentTerms(terms:List<String>,dark:Boolean,submit:(String)->Unit,remove:()->Unit) {
+internal fun RecentTerms(terms:List<String>,film:Boolean,submit:(String)->Unit,remove:()->Unit) {
     if(terms.isEmpty()) return
     var confirming by remember { mutableStateOf(false) }
-    val ink=if(dark) Cloud else Pine
-    if (confirming) CampSheet("清空搜索记录",dark,{confirming=false}) {
-        Word(if (dark) "只清空搜剧记录，想看和观看进度都会保留。" else "只清空找书记录，书架和阅读进度都会保留。",
+    val ink=Cloud
+    if (confirming) CampSheet("清空搜索记录",true,{confirming=false}) {
+        Word(if (film) "只清空搜剧记录，想看和观看进度都会保留。" else "只清空找书记录，书架和阅读进度都会保留。",
             15,ink,lines=4)
-        Capsule("确认清空",if(dark) Gold else Jade,if(dark) Cinema else Cloud,modifier=Modifier.fillMaxWidth()) {
+        Capsule("确认清空",Gold,NightSky,modifier=Modifier.fillMaxWidth()) {
             confirming=false
             remove()
         }
@@ -197,8 +196,8 @@ internal fun DiscoveryArt(film:Boolean, modifier:Modifier=Modifier, animated:Boo
         val unit=size.width/240f
         fun p(x:Float,y:Float)=Offset(x*unit,y*unit)
         val t=phase?.value ?: .37f
-        val ink=if(film) Gold else Jade
-        val tone=if(film) Wine else Rice
+        val ink=Gold
+        val tone=CampPanel
         val haze=if(film) Color(0xFFF3A978) else Color(0xFFEDB365)
         drawCircle(Brush.radialGradient(listOf(haze.copy(.23f),Color.Transparent),center,unit*54),unit*54)
         repeat(18){ i ->
@@ -270,26 +269,26 @@ internal fun ExploreNotice(
     heading: String, message: String, action: String = "", dark: Boolean = false, busy: Boolean = false,
     icon: ImageVector = Icons.Outlined.Explore, click: () -> Unit = {}
 ) {
-    val accent = if(dark) Gold else Jade
+    val accent = Gold
     Column(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=22.dp),
         horizontalAlignment=Alignment.CenterHorizontally, verticalArrangement=Arrangement.spacedBy(8.dp)) {
         if (busy) DiscoveryArt(dark)
         else Box(Modifier.size(68.dp).background(accent.copy(.08f), CircleShape),contentAlignment=Alignment.Center) {
             Icon(icon,null,Modifier.size(32.dp),tint=accent)
         }
-        Word(heading,19,if(dark) Cloud else Pine,Modifier.semantics { liveRegion=LiveRegionMode.Polite },lines=3,bold=true,center=true)
-        if(message.isNotBlank()) Text(message, color=if(dark) Mist else Moss,fontSize=14.sp,
+        Word(heading,19,Cloud,Modifier.semantics { liveRegion=LiveRegionMode.Polite },lines=3,bold=true,center=true)
+        if(message.isNotBlank()) Text(message, color=Mist,fontSize=14.sp,
             lineHeight=22.sp,textAlign=TextAlign.Center)
-        if(action.isNotBlank()) Capsule(action,accent,if(dark) Cinema else Cloud,action=click)
+        if(action.isNotBlank()) Capsule(action,accent,NightSky,action=click)
     }
 }
 
 @Composable
 internal fun TheaterBackdrop(modifier:Modifier=Modifier,content:@Composable BoxScope.()->Unit) {
-    Box(modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF211B27),Cinema,Cinema)))) {
+    Box(modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF192A42),NightSky,NightSky)))) {
         Canvas(Modifier.fillMaxWidth().height(260.dp)) {
             val c=Offset(size.width*.85f,0f)
-            drawCircle(Brush.radialGradient(listOf(Color(0xFF6F4638).copy(.44f), Color.Transparent),c,size.width*.86f),size.width*.86f,c)
+            drawCircle(Brush.radialGradient(listOf(Color(0xFF704C46).copy(.36f), Color.Transparent),c,size.width*.86f),size.width*.86f,c)
             repeat(23){ i->
                 val x=(i*73%97)/97f
                 val y=(i*137%83)/83f

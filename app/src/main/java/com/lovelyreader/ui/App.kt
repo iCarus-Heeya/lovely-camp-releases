@@ -329,9 +329,7 @@ fun LovelyReaderApp(
             onSearchModeChanged = { category -> viewModel.refreshRandomBrowse(category) },
             onCancelDiscoveryLoads = { viewModel.cancelDiscoveryLoads() },
             onOpenResult = { result -> viewModel.navigateToDetail(result) },
-            onAddResultToShelf = { result -> viewModel.startDownloadToShelf(result, keepBrowsing = true) },
-            experienceSwitch = {},
-            bottomBar = {}
+            onAddResultToShelf = { result -> viewModel.startDownloadToShelf(result, keepBrowsing = true) }
         )
     }
 
@@ -376,6 +374,7 @@ fun LovelyReaderApp(
         }
         updateAvailable?.takeIf { showUpdatePrompt && backupBusy == null && pendingBackup == null }?.let { manifest ->
             AlertDialog(
+                containerColor=CampPanel,titleContentColor=Cloud,textContentColor=Mist,
                 onDismissRequest = { showUpdatePrompt = false },
                 title = { Text("发现新版本 ${manifest.versionName}") },
                 text = {
@@ -385,47 +384,42 @@ fun LovelyReaderApp(
                             Text(
                                 formatUpdateDownloadProgress(progress),
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = appColors().roseDust
+                                color = Gold
                             )
                             if (isUpdateDownloadActive(progress)) {
                                 val fraction = progress.fraction?.takeIf { progress.phase != UpdateDownloadPhase.Connecting }
                                 if (fraction != null) {
                                     androidx.compose.material3.LinearProgressIndicator(
                                         progress = { fraction }, modifier = Modifier.fillMaxWidth(),
-                                        color = appColors().roseDust,
+                                        color = Gold,
                                         trackColor = appColors().almond.copy(alpha = .65f)
                                     )
                                 } else if (!LocalStill.current) {
                                     androidx.compose.material3.LinearProgressIndicator(
-                                        modifier = Modifier.fillMaxWidth(), color = appColors().roseDust,
+                                        modifier = Modifier.fillMaxWidth(), color = Gold,
                                         trackColor = appColors().almond.copy(alpha = .65f)
                                     )
                                 }
                             }
                         }
                         updateMessage.takeIf { it.isNotBlank() }?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = appColors().cocoa.copy(alpha = .72f))
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = Cloud.copy(alpha = .72f))
                         }
                     }
                 },
                 confirmButton = {
-                    Button(onClick = {
+                    Button(colors=ButtonDefaults.buttonColors(containerColor=Gold,contentColor=NightSky),onClick = {
                         startUpdateDownload(manifest)
                     }, enabled = !isUpdateDownloadActive(updateDownloadProgress)) {
                         Text(if (updateDownloadProgress?.phase == UpdateDownloadPhase.Ready) "再次下载" else "立即更新")
                     }
                 },
                 dismissButton = {
-                    OutlinedButton(onClick = { showUpdatePrompt = false }) { Text("稍后") }
+                    OutlinedButton(onClick = { showUpdatePrompt = false }) { Text("稍后",color=Cloud) }
                 }
             )
         }
-        val surface = when {
-            dramaEntry != null || tab == StarTab.Shows && screen == Screen.Shelf -> Cinema
-            screen == Screen.Shelf && tab != StarTab.Shelf -> NightSky
-            screen is Screen.Reader && viewModel.readerPreferences().second -> Cinema
-            else -> Rice
-        }
+        val surface = if (screen is Screen.Reader && !viewModel.readerPreferences().second) Rice else NightSky
         Column(modifier = Modifier.fillMaxSize().background(surface)) {
         BackHandler(
             enabled = dramaEntry == null &&
@@ -447,14 +441,12 @@ fun LovelyReaderApp(
             StarTheaterColors {
             DramaScreen(
                 startPage = requireNotNull(dramaEntry),
-                modifier = Modifier.safeDrawingPadding(),
+                modifier = Modifier,
                 viewModel = dramaViewModel,
                 rankingViewModel = rankingViewModel,
                 onRankingSearch = { intent: RankingSearchIntent ->
-                    // The canonical ranking identity never enters the source
-                    // detail route; only its user-facing search title is
-                    // handed to the existing drama search flow.
-                    dramaViewModel.search(intent.displayTitle)
+                    // Only the title is sent to the site. The year stays local for disambiguation.
+                    dramaViewModel.findCatalogueTitle(intent.displayTitle, intent.releaseYear)
                 },
                 diagnosticsProvider = videoPageFetcher::diagnostics,
                 onHomeBack = { dramaEntry = null }

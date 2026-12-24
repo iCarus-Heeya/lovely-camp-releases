@@ -31,6 +31,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.*
@@ -85,14 +86,14 @@ private fun ReadingTrail(value:Int, accent:Color, modifier: Modifier) {
         val y=center.y
         val end=r+(size.width-2*r)*fraction.value
         val stroke=2.dp.toPx()
-        drawLine(Pine.copy(.14f),Offset(r,y),Offset(size.width-r,y),stroke,StrokeCap.Round)
+        drawLine(Mist.copy(.25f),Offset(r,y),Offset(size.width-r,y),stroke,StrokeCap.Round)
         if (end>r) drawLine(accent,Offset(r,y),Offset(end,y),stroke,StrokeCap.Round)
         for (i in 1..3) {
             val x=r+(size.width-2*r)*i/4
-            drawCircle(if(x<end) accent else Pine.copy(.29f),r*.48f,Offset(x,y))
+            drawCircle(if(x<end) accent else Mist.copy(.49f),r*.48f,Offset(x,y))
         }
         drawCircle(accent,r,Offset(end,y))
-        drawCircle(Gold,r*.5f,Offset(end,y))
+        drawCircle(NightSky,r*.5f,Offset(end,y))
     }
 }
 
@@ -112,120 +113,159 @@ internal fun ShelfPage(books:List<Book>, lead:Book?, library:LibraryViewModel, o
     // Change the column count, never the span of a book already measured in
     // this grid. Switching rows back to covers otherwise reuses stale spans.
     val showList = list
-    val columns = if (showList) GridCells.Fixed(1) else GridCells.Adaptive(88.dp)
     val orders = remember { listOf("加入时间","阅读进度","书名") }
-    val remain = books.filter { book -> when(filter) {
-        1 -> library.progressFor(book.id) in 1..99
-        2 -> LOCAL_TXT in book.sourceIds
-        3 -> library.progressFor(book.id) == 100
-        else -> book.id != lead?.id
-    } }
-    val ink=com.lovelyreader.ui.theme.appColors()
-    val accent=if (library.appTheme.collectAsState().value==com.lovelyreader.domain.AppTheme.Warm) Jade else ink.roseDust
-    LazyVerticalGrid(state=grid,columns=columns,contentPadding=PaddingValues(start=18.dp,end=18.dp,top=9.dp,bottom=22.dp),
-        horizontalArrangement=Arrangement.spacedBy(15.dp), verticalArrangement=Arrangement.spacedBy(12.dp),
-        modifier=Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(ink.cream,Rice,ink.paper)))) {
+    val activeIds by library.downloadingBookIds.collectAsState()
+    val selection = remember(books, lead, filter, statuses) {
+        shelfSelection(books, lead, filter, library::progressFor)
+    }
+    val feature = selection.feature
+    val remain = selection.other
+    val loneCover = !showList && remain.size == 1
+    val columns = if (showList || loneCover) GridCells.Fixed(1) else GridCells.Adaptive(88.dp)
+    val accent = Gold
+    val light = rememberJacketLight(feature)
+    val largeType = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f
+    LazyVerticalGrid(state=grid,columns=columns,
+        contentPadding=PaddingValues(start=18.dp,end=18.dp,bottom=22.dp),
+        horizontalArrangement=Arrangement.spacedBy(15.dp), verticalArrangement=Arrangement.spacedBy(10.dp),
+        modifier=Modifier.fillMaxSize().background(NightSky)) {
         item(span={ GridItemSpan(maxLineSpan) }) {
             Column {
-                Row(verticalAlignment=Alignment.CenterVertically) {
-                    Word("我的书架",26,Pine,Modifier.weight(1f),bold=true)
-                    Orb(Icons.Outlined.Search,"找书",Pine,search)
-                    Capsule("导入",Color.Transparent,Pine,Icons.Outlined.Add,action=pickText)
+                Box(Modifier.fillMaxWidth()) {
+                    Box(Modifier.matchParentSize().layout { measurable, constraints ->
+                        val edge = 18.dp.roundToPx()
+                        val scene = measurable.measure(constraints.offset(horizontal=edge*2))
+                        layout(scene.width-edge*2,scene.height) { scene.placeRelative(-edge,0) }
+                    }.graphicsLayer {
+                        if (!still && grid.firstVisibleItemIndex == 0) {
+                            translationY = grid.firstVisibleItemScrollOffset * .16f
+                        }
+                    }) { LibraryLake(light, centered = feature == null) }
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth().padding(top=7.dp),
+                            verticalAlignment=Alignment.CenterVertically) {
+                            Word("书架",if(largeType)22 else 28,Cloud,Modifier.weight(1f),brush=true)
+                            Orb(Icons.Outlined.Search,"找书",action=search)
+                            Capsule("导入",Cloud.copy(.10f),Cloud,Icons.Outlined.Add,action=pickText)
+                        }
+                        val height = if (compact) 201.dp else 216.dp
+                        Box(Modifier.fillMaxWidth().heightIn(min=height)
+                            .campScene(feature?.id ?: filter, animateInitial=false),
+                            contentAlignment=Alignment.Center) {
+                            if (feature == null) {
+                                val empty = books.isEmpty()
+                                Column(Modifier.fillMaxWidth().padding(vertical=18.dp),
+                                    horizontalAlignment=Alignment.CenterHorizontally,
+                                    verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                                    Icon(Icons.Outlined.AutoStories,null,Modifier.size(32.dp),Gold)
+                                    Word(when {
+                                        empty -> "第一本，想读什么？"
+                                        filter==1 -> "还没有在读的书"
+                                        filter==2 -> "还没有本机读本"
+                                        else -> "还没有读完的书"
+                                    },24,Cloud,lines=2,brush=true,center=true)
+                                    if(empty) Capsule("找书与排行榜",Gold,NightSky,Icons.Outlined.Search,action=search)
+                                    else if(filter==2) Capsule("导入本机 TXT",Gold,NightSky,Icons.Outlined.Add,action=pickText)
+                                    else Capsule("回到全部",Gold,NightSky) { filter=0 }
+                                }
+                            } else {
+                                val position = library.lastReadPositionFor(feature.id)
+                                val place = shelfPlace(position, LocalStars.current.lastChapter(feature.id))
+                                val state = statuses[feature.id]
+                                val active = feature.id in activeIds
+                                val percent = position?.percent ?: 0
+                                Row(Modifier.fillMaxWidth().combinedClickable(
+                                    onClick={open(feature)},onLongClick={manage(feature)},onLongClickLabel="管理与换封面")
+                                    .padding(vertical=9.dp),horizontalArrangement=Arrangement.spacedBy(19.dp),
+                                    verticalAlignment=Alignment.CenterVertically) {
+                                    Box(Modifier.weight(.39f).widthIn(max=143.dp),contentAlignment=Alignment.Center) {
+                                        Box(Modifier.widthIn(max=if(compact) 106.dp else 126.dp)
+                                            .aspectRatio(.71f).padding(3.dp).graphicsLayer {
+                                                val dy = if (still || grid.firstVisibleItemIndex != 0) 0f
+                                                    else (grid.firstVisibleItemScrollOffset/size.height.coerceAtLeast(1f)).coerceIn(0f,1f)
+                                                rotationZ = -6f+5f*dy
+                                                translationY = size.height * dy * .065f
+                                            }) {
+                                            Binding(feature,Modifier.fillMaxSize().artOrigin("book:"+feature.id),flatShadow=true,onArtwork=light.accept)
+                                            Box(Modifier.align(Alignment.TopEnd).padding(end=13.dp)
+                                                .size(11.dp,23.dp).silkRibbon())
+                                        }
+                                    }
+                                    Column(Modifier.weight(.61f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                                        Row(verticalAlignment=Alignment.CenterVertically) {
+                                            Box(Modifier.size(6.dp).background(Gold,CircleShape))
+                                            Spacer(Modifier.width(6.dp))
+                                            Word(when {
+                                                active -> "正在下载"
+                                                state?.state==DownloadState.Failed -> "下载未完成"
+                                                percent==100 -> "已读完"
+                                                place!=null -> "上次读到"
+                                                else -> "未读"
+                                            },12,Gold,Modifier.weight(1f),bold=true)
+                                            Orb(Icons.Outlined.MoreHoriz,"管理这本书",Gold){manage(feature)}
+                                        }
+                                        Word(feature.title,if(largeType || feature.title.length>8) 22 else 27,
+                                            Cloud,lines=2,brush=true)
+                                        Word(place ?: feature.author.ifBlank { "我的藏书" },13,Mist,lines=2)
+                                        if (active) {
+                                            val fraction=state?.transferFraction()
+                                            if(fraction!=null) LinearProgressIndicator(progress={fraction},
+                                                Modifier.fillMaxWidth(),color=Gold,trackColor=Cloud.copy(.12f))
+                                            else if (!still) LinearProgressIndicator(Modifier.fillMaxWidth(),color=Gold)
+                                            Word(state?.transferLabel() ?: "正在连接书源…",13,Cloud,lines=3)
+                                        } else {
+                                            Row(verticalAlignment=Alignment.CenterVertically,
+                                                horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                                                ReadingTrail(percent,Gold,Modifier.weight(1f))
+                                                Word("$percent%",12,Gold)
+                                            }
+                                            val label=when(state?.state) {
+                                                DownloadState.Failed -> "重试下载"
+                                                DownloadState.Downloading,DownloadState.NotStarted -> "继续下载"
+                                                else -> if(place!=null) "继续阅读" else "开始阅读"
+                                            }
+                                            Capsule(label,Gold,NightSky,Icons.Outlined.MenuBook,Modifier.fillMaxWidth()) { open(feature) }
+                                            if(state?.state==DownloadState.Failed) Word(state.message,12,CampWarning,lines=2)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                // The categories stay under the heading even when the reading hero is filtered out.
-                if (lead!=null) {
-                    Row(Modifier.fillMaxWidth().padding(top=4.dp),verticalAlignment=Alignment.CenterVertically) {
+                if (books.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().clip(CardForm).background(Cloud.copy(.065f))
+                        .border(.7.dp,Gold.copy(.16f),CardForm),verticalAlignment=Alignment.CenterVertically) {
+                        listOf("漫游书架" to Icons.Outlined.AutoStories, "书签与摘录" to Icons.Outlined.Bookmarks).forEachIndexed { i,p ->
+                            if(i==1) Box(Modifier.width(1.dp).height(21.dp).background(Cloud.copy(.17f)))
+                            Row(Modifier.weight(1f).heightIn(min=48.dp)
+                                .campClick(action=if(i==0) roam else marks).padding(vertical=10.dp),
+                                horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically) {
+                                Icon(p.second,null,Modifier.size(18.dp),Gold)
+                                Word("  "+p.first,14,Cloud,lines=2)
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(top=5.dp),verticalAlignment=Alignment.CenterVertically) {
                         CampTabs(labels,filter,{
                             filter=it
                             grid.requestScrollToItem(0)
-                        },Modifier.weight(1f),accent,Pine.copy(.69f),textSize=14)
+                        },Modifier.weight(1f),Gold,Mist,textSize=14)
                         Box {
-                            Orb(Icons.Outlined.Sort,"排序",Pine){order=true}
+                            Orb(Icons.Outlined.Sort,"排序",Mist){order=true}
                             DropdownMenu(expanded=order,onDismissRequest={order=false},
-                                shape=CardForm,containerColor=ink.paper,shadowElevation=9.dp){
+                                shape=CardForm,containerColor=CampPanel,shadowElevation=9.dp) {
                                 orders.forEachIndexed { i,item ->
                                     val selectedOrder=i==sort.ordinal
-                                    DropdownMenuItem(text={ Word(item,15,if(selectedOrder) accent else Pine,bold=selectedOrder) },
+                                    DropdownMenuItem(text={Word(item,15,if(selectedOrder) Gold else Cloud,bold=selectedOrder)},
                                         modifier=Modifier.semantics { selected=selectedOrder },
-                                        trailingIcon={if(selectedOrder) Icon(Icons.Outlined.Check,null,tint=accent)},
-                                        onClick={library.setShelfSortMode(ShelfSortMode.entries[i]);order=false})
+                                        trailingIcon={if(selectedOrder) Icon(Icons.Outlined.Check,null,tint=Gold)},
+                                        onClick={ library.setShelfSortMode(ShelfSortMode.entries[i]); order=false })
                                 }
                             }
                         }
-                        Orb(if(list) Icons.Outlined.GridView else Icons.Outlined.ViewList,"切换书架布局",Pine){list=!list}
+                        Orb(if(list) Icons.Outlined.GridView else Icons.Outlined.ViewList,"切换书架布局",Mist){list=!list}
                     }
-                }
-                Spacer(Modifier.height(if(compact) 7.dp else 14.dp))
-                if (lead==null) Column(Modifier.fillMaxWidth().padding(vertical=24.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                    Icon(Icons.Outlined.AutoStories,null,Modifier.size(55.dp),accent)
-                    Word("第一本，想读什么？",22,Pine,Modifier.padding(vertical=14.dp))
-                    Capsule("找书与排行榜",accent,Color.White,Icons.Outlined.Search,action=search)
-                    TextButton(onClick=pickText){Word("也可以导入本机 TXT",14,accent)}
-                } else {
-                    if (filter == 0) {
-                        val progress=library.progressFor(lead.id)
-                        val state=statuses[lead.id]
-                        val active = lead.id in library.downloadingBookIds.collectAsState().value
-                        val caption = when {
-                            active -> "正在下载"
-                            state?.state==DownloadState.Failed -> "下载未完成"
-                            progress==100 -> "已读完"
-                            progress>0 -> "正在读"
-                            else -> "未读"
-                        }
-                        Row(Modifier.fillMaxWidth().campScene(lead.id, animateInitial=false)
-                            .combinedClickable(onClick={open(lead)},onLongClick={manage(lead)},onLongClickLabel="管理与换封面")
-                            .padding(vertical=if(compact) 4.dp else 10.dp),horizontalArrangement=Arrangement.spacedBy(18.dp),
-                            verticalAlignment=Alignment.CenterVertically) {
-                            Box(Modifier.weight(if(compact) .38f else .43f).aspectRatio(.72f).padding(5.dp).rotate(-7f)) {
-                                Binding(lead,Modifier.fillMaxSize(),flatShadow=true)
-                                Box(Modifier.align(Alignment.TopEnd).padding(end=13.dp).size(11.dp,23.dp).silkRibbon())
-                            }
-                            Column(Modifier.weight(.57f),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment=Alignment.CenterVertically) {
-                                    Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically) {
-                                        Box(Modifier.size(6.dp).background(accent,CircleShape))
-                                        Spacer(Modifier.width(6.dp))
-                                        Word(caption,12,accent,lines=2,bold=true)
-                                    }
-                                    Icon(Icons.Outlined.MoreHoriz,"管理这本书",Modifier.size(48.dp).clip(CircleShape).campClick{manage(lead)}.padding(12.dp),accent)
-                                }
-                                Word(lead.title,24,Pine,lines=2,bold=true)
-                                Word(lead.author,13,Pine.copy(.77f))
-                                if (active && state != null) {
-                                    val fraction = state.transferFraction()
-                                    if (fraction != null)
-                                        LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth(),color=accent,trackColor=accent.copy(.12f))
-                                    else if (!LocalStill.current) LinearProgressIndicator(modifier=Modifier.fillMaxWidth(),color=accent,trackColor=accent.copy(.12f))
-                                    Word(state.transferLabel(),13,Pine,lines=3)
-                                } else Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-                                    ReadingTrail(progress,accent,Modifier.weight(1f))
-                                    Word("$progress%",12,Pine)
-                                }
-                                val button=when(state?.state) {
-                                    DownloadState.Failed->"重试下载"
-                                    DownloadState.Downloading-> "继续下载"
-                                    DownloadState.NotStarted->"继续下载"
-                                    else-> if(progress>0)"继续阅读" else "开始阅读"
-                                }
-                                if (!active) Capsule(button,accent,Color.White,Icons.Outlined.ArrowForward,action={open(lead)})
-                                if(state?.state==DownloadState.Failed) Word(state.message,12,Color(0xFF994E3C),lines=2)
-                            }
-                        }
-                        Spacer(Modifier.height(if(compact) 9.dp else 16.dp))
-                    }
-                    Row(Modifier.fillMaxWidth().clip(CardForm).background(accent.copy(.068f)),
-                        verticalAlignment=Alignment.CenterVertically) {
-                        listOf("漫游书架" to Icons.Outlined.AutoStories, "书签与摘录" to Icons.Outlined.Bookmarks).forEachIndexed { i,p ->
-                            if(i==1) Box(Modifier.width(1.dp).height(22.dp).background(accent.copy(.2f)))
-                            Row(Modifier.weight(1f).heightIn(min=48.dp).campClick(action=if(i==0) roam else marks).padding(vertical=12.dp),
-                                horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically) {
-                                Icon(p.second,null,Modifier.size(18.dp),accent)
-                                Word("  "+p.first,14,Pine,lines=2,bold=true)
-                            }
-                        }
-                    }
-
                 }
             }
         }
@@ -241,29 +281,31 @@ internal fun ShelfPage(books:List<Book>, lead:Book?, library:LibraryViewModel, o
             val motion=if(still)Modifier else Modifier.animateItem(fadeInSpec=null,
                 placementSpec=tween(215,easing=CampEase),fadeOutSpec=null)
             val card=motion.combinedClickable(onClick={open(book)},onLongClick={manage(book)},onLongClickLabel="管理与换封面")
-            if(showList) Row(card.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
-                Binding(book,Modifier.size(53.dp,74.dp),flatShadow=true)
-                Column(Modifier.weight(1f)) {
-                    Word(book.title,17,Pine,lines=2,bold=true)
-                    Word(book.author,13,accent)
-                    Word(info,12,Pine.copy(.7f))
+            if(loneCover) Row(card.fillMaxWidth().clip(CardForm).background(CampPanel).padding(12.dp),
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(15.dp)) {
+                Binding(book,Modifier.size(76.dp,106.dp).artOrigin("book:"+book.id),flatShadow=true)
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                    Word(book.title,19,Cloud,lines=2,bold=true)
+                    if(book.author.isNotBlank()) Word(book.author,13,Mist)
+                    Word(info,13,Gold)
                 }
-                Orb(Icons.Outlined.MoreHoriz,"管理这本书",Pine){manage(book)}
+                Orb(Icons.Outlined.MoreHoriz,"管理这本书",Mist){manage(book)}
+            } else if(showList) Row(card.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
+                Binding(book,Modifier.size(53.dp,74.dp).artOrigin("book:"+book.id),flatShadow=true)
+                Column(Modifier.weight(1f)) {
+                    Word(book.title,17,Cloud,lines=2,bold=true)
+                    Word(book.author,13,accent)
+                    Word(info,12,Mist)
+                }
+                Orb(Icons.Outlined.MoreHoriz,"管理这本书",Cloud){manage(book)}
             } else Column(card,verticalArrangement=Arrangement.spacedBy(5.dp)) {
-                Binding(book,Modifier.fillMaxWidth().aspectRatio(.719f),flatShadow=true)
-                Word(book.title,15,Pine,lines=2,bold=true)
-                Word(info,12,Pine.copy(.68f))
+                Binding(book,Modifier.fillMaxWidth().aspectRatio(.719f).artOrigin("book:"+book.id),flatShadow=true)
+                Word(book.title,15,Cloud,lines=2,bold=true)
+                Word(info,12,Mist)
             }
         }
-        if (remain.isEmpty() && lead!=null) item(span={GridItemSpan(maxLineSpan)}) {
-            if (filter==0) TextButton(onClick=search){ Word("去找本书",15,accent) }
-            else ExploreNotice(when(filter) {
-                1 -> "还没有在读的书"
-                2 -> "还没有本机读本"
-                else -> "暂时没有读完的书"
-            }, if(filter==2) "从设备里选择一份 TXT，导入后就能离线阅读。" else "",
-                if(filter==2) "导入 TXT" else "回到全部",icon=Icons.Outlined.AutoStories,
-                click=if(filter==2) pickText else { { filter=0 } })
+        if (filter==0 && remain.isEmpty() && feature!=null) item(span={ GridItemSpan(maxLineSpan) }) {
+            TextButton(onClick=search){ Word("去找本书",15,Gold) }
         }
     }
 }
@@ -273,39 +315,53 @@ internal fun Roam(books:List<Book>,back:()->Unit,open:(Book)->Unit,manage:(Book)
     val pager=rememberPagerState {books.size}
     val focus=books[pager.currentPage.coerceAtMost(books.lastIndex)]
     val scope=rememberCoroutineScope()
+    val light = rememberJacketLight(focus)
+    BoxWithConstraints(Modifier.fillMaxSize().background(NightSky)) {
+    val compact = maxHeight < 600.dp || androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f
+    val coverWidth = (maxHeight * if (compact) .275f else .29f).coerceIn(112.dp,226.dp)
+    LibraryLake(light, centered = true)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical=12.dp),
         horizontalAlignment=Alignment.CenterHorizontally) {
         Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically) {
-            Orb(Icons.Outlined.Close,"关闭漫游",Pine,back)
-            Word("漫游书架",22,Pine,Modifier.weight(1f),bold=true,center=true)
-            Orb(Icons.Outlined.Palette,"换封面",Pine){manage(focus)}
+            Orb(Icons.Outlined.Close,"关闭漫游",Cloud,back)
+            Word("漫游书架",24,Cloud,Modifier.weight(1f),brush=true,center=true)
+            Orb(Icons.Outlined.Palette,"换封面",Cloud){manage(focus)}
         }
         val still = LocalStill.current
         BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max=396.dp)) {
-            val pad=(maxWidth*.21f).coerceAtLeast((maxWidth-248.dp)/2f)
-            HorizontalPager(pager,contentPadding=PaddingValues(horizontal=pad,vertical=25.dp),pageSpacing=5.dp,
+            val pad=maxOf(maxWidth*.21f,(maxWidth-coverWidth)/2f)
+            HorizontalPager(pager,contentPadding=PaddingValues(horizontal=pad,vertical=if (compact) 9.dp else 16.dp),pageSpacing=5.dp,
                 beyondViewportPageCount=1,key={books[it].id}) { i ->
-                Binding(books[i],Modifier.fillMaxWidth().aspectRatio(.72f).graphicsLayer {
+                Binding(books[i],Modifier.fillMaxWidth().aspectRatio(.72f).artOrigin("book:"+books[i].id).graphicsLayer {
                     val dx=if (still) 0f else (pager.currentPage-i)+pager.currentPageOffsetFraction
                     rotationY=dx*22f
                     cameraDistance=12*density
                     scaleX=1-.21f*abs(dx).coerceAtMost(1f)
                     scaleY=scaleX
                     alpha=1-.55f*abs(dx).coerceAtMost(1f)
-                }.campClick(if(i==pager.currentPage) "打开${books[i].title}" else "选中${books[i].title}") { if(i==pager.currentPage) open(books[i]) else scope.launch { pager.goTo(i,still) } })
+                }.campClick(if(i==pager.currentPage) "打开${books[i].title}" else "选中${books[i].title}") { if(i==pager.currentPage) open(books[i]) else scope.launch { pager.goTo(i,still) } },
+                    onArtwork=if (i==pager.currentPage) light.accept else null)
             }
         }
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(18.dp)){
-            StepOrb(Icons.Outlined.ChevronLeft,"上一本",Pine,pager.currentPage>0){scope.launch{pager.goTo(pager.currentPage-1,still)}}
+            StepOrb(Icons.Outlined.ChevronLeft,"上一本",Cloud,pager.currentPage>0){scope.launch{pager.goTo(pager.currentPage-1,still)}}
             Column(horizontalAlignment=Alignment.CenterHorizontally) {
-                PageBeads(pager,Jade,Pine.copy(.23f))
-                Word("${pager.currentPage+1}   /   ${books.size}",13,Pine)
+                PageBeads(pager,Gold,Cloud.copy(.23f))
+                Word("${pager.currentPage+1}   /   ${books.size}",13,Cloud)
             }
-            StepOrb(Icons.Outlined.ChevronRight,"下一本",Pine,pager.currentPage<books.lastIndex){scope.launch{pager.goTo(pager.currentPage+1,still)}}
+            StepOrb(Icons.Outlined.ChevronRight,"下一本",Cloud,pager.currentPage<books.lastIndex){scope.launch{pager.goTo(pager.currentPage+1,still)}}
         }
-        Word(focus.title,25,Pine,Modifier.campScene(focus.id,animateInitial=false).padding(horizontal=22.dp,vertical=7.dp),lines=2,bold=true,center=true)
-        Word(focus.author,14,Jade)
-        Word(focus.summary,15,Pine,Modifier.padding(horizontal=28.dp,vertical=16.dp),lines=3)
-        Capsule("打开这本书",Jade,Color.White,Icons.Outlined.MenuBook){open(focus)}
+        Word(focus.title,25,Cloud,Modifier.campScene(focus.id,animateInitial=false)
+            .campClick("打开这本书"){ open(focus) }.padding(horizontal=22.dp,vertical=7.dp),lines=2,brush=true,center=true)
+        Word(focus.author,14,Gold)
+        Spacer(Modifier.height(13.dp))
+        Capsule("打开这本书",Gold,NightSky,Icons.Outlined.MenuBook){open(focus)}
+        val text=remember(focus.id,focus.summary) {
+            focus.summary.lineSequence().map { it.trim() }
+                .dropWhile { it.isBlank() || it=="作者："+focus.author || it.contains(focus.title) && it.length<focus.title.length+8 }
+                .filter { it.isNotBlank() }.joinToString("  ")
+        }
+        if(text.isNotBlank()) Word(text,14,Mist,Modifier.padding(horizontal=28.dp,vertical=13.dp),lines=if(compact) 2 else 3)
     }
+}
 }

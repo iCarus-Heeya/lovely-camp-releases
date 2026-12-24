@@ -73,7 +73,7 @@ internal fun cinemaSelection(shows: List<StarShow>, group: CinemaGroup): CinemaS
 @Composable
 internal fun ShowPage(
     shows: List<StarShow>, dramas: DramaViewModel, browse: () -> Unit, rankings: () -> Unit,
-    downloads: () -> Unit, local: () -> Unit, open: (StarShow) -> Unit, searchFilm: (String) -> Unit, details: (StarShow) -> Unit
+    downloads: () -> Unit, local: () -> Unit, open: (StarShow) -> Unit, searchFilm: (Pick) -> Unit, details: (StarShow) -> Unit
 ) {
     val watch by dramas.watchlist.collectAsState()
     val refreshing by dramas.watchlistRefreshing.collectAsState()
@@ -111,7 +111,7 @@ internal fun ShowPage(
                         }
                     }) {
                     if (lead == null) NightScene(2, Modifier.matchParentSize(), false)
-                    else ShowArt(lead, Modifier.matchParentSize(), hero = true)
+                    else ShowArt(lead, Modifier.matchParentSize().artOrigin("film:"+lead.name), hero = true)
                 }
                 Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                     0f to Cinema.copy(.94f), .18f to Cinema.copy(.52f), .38f to Cinema.copy(.05f),
@@ -152,7 +152,10 @@ internal fun ShowPage(
                             }
                         }
                         Word(lead?.name ?: emptyTitle, if (compact || (lead?.name?.length ?: 0) > 11) 24 else 30,
-                            Cloud, Modifier.semantics { heading() }, lines=3, brush=true)
+                            Cloud, Modifier.fillMaxWidth().semantics { heading() }
+                                .then(if(lead==null) Modifier else Modifier.campClick(
+                                    if(lead.recent!=null) "继续看" else "查看剧集") { open(lead) }),
+                            lines=3, brush=true)
                         val info = if (lead == null) copy else listOfNotNull(lead.seen,status)
                             .joinToString(if(compact) " · " else "   ·   ").ifBlank { "已加入想看" }
                         Word(if(compact) info.replace("  ·  "," · ").replace("第 ","第").replace(" 集","集") else info,
@@ -204,10 +207,10 @@ internal fun ShowPage(
         }
         items(selected.remaining) { item ->
             Row(Modifier.padding(horizontal=14.dp,vertical=5.dp).fillMaxWidth().clip(CardForm)
-                .background(Color(0xFF211E27)).campClick(if (item.recent != null) "继续看" else "查看剧集") { open(item) }
+                .background(CampPanel).campClick(if (item.recent != null) "继续看" else "查看剧集") { open(item) }
                 .padding(11.dp), verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.spacedBy(13.dp)) {
-                ShowArt(item,Modifier.size(62.dp,83.dp))
+                ShowArt(item,Modifier.size(62.dp,83.dp).artOrigin("film:"+item.name))
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){
                     Word(item.name,17,Cloud,lines=2,bold=true)
                     Word(item.seen ?: item.latest ?: "查看剧集",13,Mist,lines=2)
@@ -232,7 +235,7 @@ internal fun ShowPage(
                 horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                 items(picks,key={it.id}) { film ->
                     Column(Modifier.width(106.dp).clip(RoundedCornerShape(10.dp))
-                        .campClick("搜索《${film.title}》") { searchFilm(film.title) },
+                        .campClick("搜索《${film.title}》") { searchFilm(film) },
                         verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         RankingPoster(film.poster,film.title,Modifier.fillMaxWidth().height(149.dp)
                             .clip(RoundedCornerShape(10.dp)),ContentScale.Crop)
@@ -253,12 +256,15 @@ internal fun ShowPage(
     }
 }
 
+internal fun savedPassages(books:List<Book>, library:LibraryViewModel) =
+    books.flatMap { book -> library.marks(book.id).map { book to it } }.reversed()
+
 @Composable
 internal fun StarTrail(books:List<Book>,shows:List<StarShow>,library:LibraryViewModel,prefs:StarPreferences,
                        settings:()->Unit,read:(Book,StarMark?)->Unit,watch:(StarShow)->Unit,local:()->Unit) {
     var rev by remember { mutableIntStateOf(0) }
     var deleting by remember { mutableStateOf<Bookmark?>(null) }
-    val marks=remember(books,rev){books.flatMap { book -> library.marks(book.id).map { book to it } }.reversed()}
+    val marks=remember(books,rev){savedPassages(books,library)}
     val active=books.filter{library.progressFor(it.id)>0 || it.id==prefs.lastBook}.sortedByDescending{ it.id==prefs.lastBook }
     val recent=shows.filter{it.recent!=null}
     val stars=active.take(3).map { book -> book.title to { read(book,null) } }+
@@ -268,9 +274,9 @@ internal fun StarTrail(books:List<Book>,shows:List<StarShow>,library:LibraryView
         item {
             Box(Modifier.fillMaxWidth().height(265.dp)){
                 NightScene(2,Modifier.fillMaxSize(),false)
-                Box(Modifier.matchParentSize().background(NightSky.copy(.59f)))
+                Box(Modifier.matchParentSize().background(NightSky.copy(.39f)))
                 Row(Modifier.fillMaxWidth().padding(15.dp),verticalAlignment=Alignment.CenterVertically) {
-                    Word("故事星图",26,Cloud,Modifier.weight(1f),brush=true)
+                    Word("故事星图",28,Cloud,Modifier.weight(1f),brush=true)
                     Orb(if(prefs.still)Icons.Outlined.MotionPhotosOff else Icons.Outlined.AutoAwesome,
                         if(prefs.still)"开启动效" else "减少动效") {
                         prefs.toggleMotion()
@@ -302,7 +308,7 @@ internal fun StarTrail(books:List<Book>,shows:List<StarShow>,library:LibraryView
         if(marks.isEmpty()) item { Word("阅读时点书签，或长按正文留下摘录",14,Mist,Modifier.padding(horizontal=18.dp)) }
         items(marks) { (book,mark) ->
             val parsed=StarMark.read(mark)
-            Row(Modifier.padding(horizontal=17.dp,vertical=4.dp).fillMaxWidth().background(Color(0xFF152537),CardForm)
+            Row(Modifier.padding(horizontal=17.dp,vertical=4.dp).fillMaxWidth().background(CampPanel,CardForm)
                 .clip(CardForm).campClick {read(book,parsed)}.padding(13.dp), verticalAlignment=Alignment.CenterVertically) {
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
                     Word(book.title+(parsed?.let{"   ·   第 ${it.page+1} 页"}?:""),13,Gold)
@@ -319,8 +325,8 @@ internal fun StarTrail(books:List<Book>,shows:List<StarShow>,library:LibraryView
             }
         }
         item { Word("阅读与观看",19,Cloud,Modifier.padding(start=18.dp,top=22.dp,bottom=6.dp),bold=true) }
-        items(recent){ show -> StoryRow("继续观看",show.name,show.seen.orEmpty(),Icons.Outlined.PlayArrow,{watch(show)}){ ShowArt(show,Modifier.fillMaxSize()) } }
-        items(active){ book -> StoryRow("已读 ${library.progressFor(book.id)}%",book.title,book.author,Icons.Outlined.MenuBook,{ read(book,null) }){ Binding(book,Modifier.fillMaxSize()) } }
+        items(recent){ show -> StoryRow("继续观看",show.name,show.seen.orEmpty(),Icons.Outlined.PlayArrow,{watch(show)}){ ShowArt(show,Modifier.fillMaxSize().artOrigin("film:"+show.name)) } }
+        items(active){ book -> StoryRow("已读 ${library.progressFor(book.id)}%",book.title,book.author,Icons.Outlined.MenuBook,{ read(book,null) }){ Binding(book,Modifier.fillMaxSize().artOrigin("book:"+book.id)) } }
     }
     deleting?.let { mark ->
         CampSheet("移除书签或摘录",true,{deleting=null}) {

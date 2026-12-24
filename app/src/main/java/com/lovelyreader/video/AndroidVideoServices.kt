@@ -12,6 +12,7 @@ import com.lovelyreader.source.HttpTextClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -89,6 +90,39 @@ class AndroidVideoPageFetcher(
         closeConnectionOnCancellation = true
     )
 ) : VideoPageFetcher {
+    override suspend fun catalogueHop(url: String): CatalogueHop {
+        val transport = trustedDnsFallback as? AndroidTrustedVideoDnsFallback
+            ?: return CatalogueHop.Page(get(url))
+        requireTrustedVideoHttpsUrl(url)
+        suspend fun probe(trusted: Boolean): CatalogueHop {
+            val route = if (trusted) "可信 DNS" else "系统 DNS"
+            return try {
+                transport.catalogueHop(url, trusted).also { result ->
+                    val detail = when (result) {
+                        is CatalogueHop.Redirect -> "收到 ${result.code} 跳转，检查下一站"
+                        is CatalogueHop.Page -> pageKind(result.html)
+                    }
+                    requestDiagnostics.record("目录", url, "$route · $detail")
+                }
+            } catch (error: IOException) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                requestDiagnostics.record("目录", url, "$route · ${trustedVideoFailureType(error)}")
+                throw error
+            }
+        }
+        return try {
+            probe(false)
+        } catch (error: IOException) {
+            if (error is VideoHttpResponseException) throw error
+            probe(true)
+        }
+    }
+
+    override fun acceptCatalogue(url: String, html: String) {
+        searchFormPageCache.store(url, html)
+        requestDiagnostics.record("目录", url, "已验证片源首页及同站搜索入口")
+    }
+
     override fun searchRoutes(): VideoSearchRoutes = VideoSearchRoutes(
         primary = object : VideoPageFetcher {
             override suspend fun get(url: String): String {
@@ -127,7 +161,7 @@ class AndroidVideoPageFetcher(
             page.also { requestDiagnostics.record(method, url, pageKind(it)) }
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
-            requestDiagnostics.record(method, url, "普通搜索请求失败：${error.javaClass.simpleName}")
+            requestDiagnostics.record(method, url, "普通搜索请求失败：${trustedVideoFailureType(error)}")
             throw error
         }
     }
@@ -407,8 +441,9 @@ internal suspend fun recordVideoRequestFailureDiagnostics(
     } else {
         "请求失败：$type"
     }
-    diagnostics.record(method, url, failureLabel)
-    if (isTransientVideoNetworkFailure(error)) {
+    val rejected = isVideoPeerIdentityFailure(error)
+    diagnostics.record(method, url, if (rejected) "$failureLabel · 证书或主机名校验失败，不再重试本线路" else failureLabel)
+    if (!rejected && isTransientVideoNetworkFailure(error)) {
         probe.inspect(url).forEach { detail -> diagnostics.record("网络检测", url, detail) }
     }
 }

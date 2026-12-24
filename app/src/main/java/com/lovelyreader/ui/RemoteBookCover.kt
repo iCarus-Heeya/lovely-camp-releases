@@ -38,7 +38,8 @@ fun BookCoverImage(
     title: String,
     author: String,
     modifier: Modifier = Modifier,
-    showAuthor: Boolean = true
+    showAuthor: Boolean = true,
+    onArtwork: (suspend (Bitmap) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val fixtureAsset = url?.takeIf { it.startsWith("fixture://") }?.removePrefix("fixture://")
@@ -56,6 +57,9 @@ fun BookCoverImage(
     }.value
 
     if (bitmap != null) {
+        if (onArtwork != null) androidx.compose.runtime.LaunchedEffect(bitmap, onArtwork) {
+            onArtwork(bitmap)
+        }
         Image(
             bitmap = bitmap.asImageBitmap(),
             contentDescription = "$title 封面",

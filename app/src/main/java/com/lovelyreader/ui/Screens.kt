@@ -456,6 +456,7 @@ internal fun ReaderScreen(
     var showCatalog by remember { mutableStateOf(false) }
 
     val quiet = LocalStill.current
+    val journal = LocalStars.current
     LaunchedEffect(book.id) {
         loadChapter()
     }
@@ -634,6 +635,10 @@ internal fun ReaderScreen(
                 val start = starts.getOrNull(page) ?: return
                 val position = if (requestedMark == null && page == pageAtOffset(starts,exactOffset,savedIndex))
                     exactOffset ?: start else start
+                if (layoutReady) {
+                    val label = chapters.getOrNull(readingChapterIndex(chapters, page))?.title
+                    journal.rememberChapter(book.id, page, position, label?.takeUnless { it == book.title })
+                }
                 if (page == savedIndex && position == exactOffset && requestedMark == null &&
                     !(layoutReady && partialChars>0)) return
                 savedIndex = page
@@ -797,7 +802,12 @@ internal fun ReaderScreen(
                                 .coerceIn(-1f, 1f)
                             val intensity = kotlin.math.sin(offset.absoluteValue * kotlin.math.PI).toFloat().coerceAtLeast(0f)
                             if (intensity > .001f) {
-                                val edge = (8.dp.toPx() + size.width * .17f * intensity)
+                                val edge = (7.dp.toPx() + size.width * .16f * intensity)
+                                // The paper edge catches light at the fold, then relaxes on release.
+                                val edgeX = if (offset >= 0) size.width - .5.dp.toPx() else .5.dp.toPx()
+                                drawLine((if(offset>=0) Color.White else Color.Black)
+                                    .copy((if(nightMode) .12f else .36f)*intensity),
+                                    androidx.compose.ui.geometry.Offset(edgeX,0f),androidx.compose.ui.geometry.Offset(edgeX,size.height),1.dp.toPx())
                                 val shadow = Color.Black.copy(alpha = .20f * intensity)
                                 val glint = Color.White.copy(alpha = (if (nightMode) .035f else .24f) * intensity)
                                 if (offset >= 0) drawRect(Brush.horizontalGradient(
@@ -890,8 +900,12 @@ internal fun ReaderScreen(
             AnimatedVisibility(
                 visible = showReaderChrome,
                 modifier = Modifier.align(Alignment.TopCenter),
-                enter = if (quiet) androidx.compose.animation.EnterTransition.None else fadeIn() + slideInVertically { -it },
-                exit = if (quiet) androidx.compose.animation.ExitTransition.None else fadeOut() + slideOutVertically { -it }
+                enter = if (quiet) androidx.compose.animation.EnterTransition.None else
+                    fadeIn(androidx.compose.animation.core.tween(100)) +
+                        slideInVertically(androidx.compose.animation.core.tween(240,easing=CampEase)) { -it },
+                exit = if (quiet) androidx.compose.animation.ExitTransition.None else
+                    fadeOut(androidx.compose.animation.core.tween(135)) +
+                        slideOutVertically(androidx.compose.animation.core.tween(165)) { -it }
             ) {
                 Row(
                     modifier = Modifier
@@ -971,7 +985,9 @@ internal fun ReaderScreen(
                     close={showCatalog=false}, jump=::visitPage)
             }
 
-            if (!quiet && pages.isNotEmpty()) ReaderReveal(book, pageColor)
+            val failed = pages.isEmpty() && chapterContent == null && chapterLoadAttempted
+            var opened by remember(book.id) { mutableStateOf(false) }
+            val entering = !quiet && !failed && !opened
             // 分页完成前持续显示加载/失败覆盖层，避免露出空白正文
             if (pages.isEmpty()) {
                 if (chapterContent == null && chapterLoadAttempted) {
@@ -987,7 +1003,7 @@ internal fun ReaderScreen(
                 } else {
                     ReaderEntry(
                         book = book,
-                        message = loadingText,
+                        message = loadingText, reserveJacket=entering,
                         onBack = navigateBack,
                         readerBackground = pageColor,
                         readerTextColor = readerTextColor,
@@ -995,6 +1011,7 @@ internal fun ReaderScreen(
                     )
                 }
             }
+            if (entering) ReaderReveal(book, pageColor, ready=pages.isNotEmpty()) { opened=true }
         }
         }
     }

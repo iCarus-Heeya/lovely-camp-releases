@@ -67,4 +67,19 @@ class VideoNetworkRetryTest {
                 assertEquals(2, attempts)
             }
     }
+
+    @Test
+    fun `chain validation failure is never retried as a timeout`() = runTest {
+        val wrapped = SSLHandshakeException("validation").apply {
+            initCause(java.security.cert.CertificateExpiredException())
+        }
+        val failure = runCatching {
+            retryVideoPageRequest<String>(
+                request = { throw wrapped },
+                onRetry = { _, _ -> error("must not retry") },
+                wait = { error("must not wait") }
+            )
+        }.exceptionOrNull()
+        assertEquals(wrapped, failure)
+    }
 }

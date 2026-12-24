@@ -49,6 +49,13 @@ internal fun RankingRequest.withoutFacets() =
 internal fun rankingPeriodCopy(label: String, year: Int?): String =
     if (label=="年度") if(year==null) "年度榜 · 不限发行年份" else "年度榜" else label
 
+// The initial period already appears in the board subtitle.
+internal fun RankingRequest.appliedFilterCount(capabilities: RankingCapabilities): Int {
+    val defaultPeriod = capabilities.normalizedPeriods().firstOrNull()?.id
+    return listOfNotNull(region, year, genre, language).size +
+        if (period != null && period != defaultPeriod) 1 else 0
+}
+
 internal fun RankingRequest.facetLabels(capabilities: RankingCapabilities): List<String> =
     listOfNotNull(capabilities.normalizedPeriods().firstOrNull { it.id==period }?.label?.let {
         rankingPeriodCopy(it, year)
@@ -63,7 +70,7 @@ internal fun RankingControls(
     back:()->Unit, refresh:()->Unit, apply:(RankingRequest)->Unit
 ) {
     var editing by rememberSaveable { mutableStateOf(rankingFiltersExpandedByDefault) }
-    val facets=remember(capabilities,request) { request?.facetLabels(capabilities).orEmpty() }
+    val count = remember(capabilities, request) { request?.appliedFilterCount(capabilities) ?: 0 }
     val sections=remember(capabilities,request?.region) { rankingSections(capabilities,request?.region) }
     val boards=remember(capabilities) { capabilities.normalizedBoards() }
     val media=remember(capabilities) { capabilities.normalizedMediaTypes() }
@@ -76,14 +83,13 @@ internal fun RankingControls(
             else Icon(Icons.Outlined.Refresh,if(refreshing)"榜单更新中" else "刷新排行榜",tint=Cloud)
         }
         if(enabled && sections.isNotEmpty()) {
-            val count=facets.size
             Row(Modifier.heightIn(min=48.dp).testTag("ranking-more-filters").clip(CircleShape)
                 .campClick("筛选榜单") { editing=true }
                 .padding(vertical=5.dp).background(Gold.copy(.13f),CircleShape)
                 .border(.8.dp,Gold.copy(.4f),CircleShape).padding(horizontal=13.dp,vertical=8.dp),
                 horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Tune,null,Modifier.size(18.dp),Gold)
-                Word(if(count>1)"筛选 $count" else "筛选",14,Gold,bold=true)
+                Word(if(count>0)"筛选 $count" else "筛选",14,Gold,bold=true)
             }
         }
     }
@@ -359,7 +365,7 @@ internal fun RankingCard(entry:RankingEntry,onSearch:(RankingSearchIntent)->Unit
     val rank = entry.rank
     val hero = rank==1
     val key = remember(entry.canonicalId) { canonicalTestKey(entry.canonicalId) }
-    val open = { onSearch(RankingSearchIntent(entry.canonicalId,title,entry.aliases.toList())) }
+    val open = { onSearch(RankingSearchIntent(entry.canonicalId,title,entry.aliases.toList(),entry.releaseYear)) }
     val narrow=LocalConfiguration.current.screenWidthDp<350
     val compact=LocalDensity.current.fontScale>1.15f || LocalConfiguration.current.screenWidthDp<320
     val name = "搜索《$title》"

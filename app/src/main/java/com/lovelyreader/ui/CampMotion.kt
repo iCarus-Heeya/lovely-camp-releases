@@ -140,7 +140,7 @@ private class PressFeedback(private val source: InteractionSource) : DelegatingN
     }
 
     override fun ContentDrawScope.draw() {
-        val contraction = .039f * level.value
+        val contraction = .032f * level.value
         if (contraction > 0f) scale(1f - contraction) { this@draw.drawContent() } else drawContent()
         if (focused) {
             val r = 16.dp.toPx()
@@ -187,9 +187,17 @@ internal fun Modifier.artOrigin(key: String): Modifier = composed {
     }
 }
 
-internal fun Modifier.artLanding(key: String): Modifier = composed {
+@Composable
+internal fun rememberArtStart(key: String): Rect? {
+    val origins = LocalOrigins.current
+    return remember(key, origins) { origins?.entries?.get(key) }
+}
+
+internal fun Modifier.artLanding(key: String, alternate: String? = null): Modifier = composed {
     val registry = LocalOrigins.current
-    val start = remember(key) { registry?.entries?.get(key) }
+    val start = remember(key, alternate) {
+        registry?.entries?.get(key) ?: alternate?.let { registry?.entries?.get(it) }
+    }
     if (start == null || LocalStill.current) return@composed this
     val progress = remember(key) { Animatable(0f) }
     var end by remember(key) { mutableStateOf<Rect?>(null) }
@@ -198,12 +206,12 @@ internal fun Modifier.artLanding(key: String): Modifier = composed {
         if (end == null) end = it.boundsInWindow()
     }.graphicsLayer {
         val target = end
-        if (target != null && target.width > 0f && progress.value < 1f) {
+        if (target != null && target.width > 0f && target.height > 0f && progress.value < 1f) {
             val t = 1f - progress.value
             translationX = (start.center.x - target.center.x) * t
             translationY = (start.center.y - target.center.y) * t
             scaleX = 1f + ((start.width / target.width).coerceIn(.36f, 1.6f) - 1f) * t
-            scaleY = scaleX
+            scaleY = 1f + ((start.height / target.height).coerceIn(.36f, 1.6f) - 1f) * t
             rotationZ = -3f * t * (1f - abs(2f * t - 1f))
         } else if (target == null) alpha = 0f
     }

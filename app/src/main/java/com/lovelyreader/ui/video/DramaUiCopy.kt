@@ -21,7 +21,12 @@ internal fun dramaStatusCopy(status: DramaStatus): String = when (status) {
     DramaStatus.RootUnavailable -> "片源暂时连不上，请稍后再试"
     DramaStatus.Searching -> "正在查找剧集…"
     DramaStatus.NoSearchResults -> "没有找到匹配的剧集"
-    DramaStatus.CastTargetUnavailable -> "当前片源暂不支持投屏，仍可在手机上观看"
+    DramaStatus.CastTargetUnavailable -> "当前片源暂不支持投屏"
+}
+
+internal fun playerWaitMessage(pageLoaded: Boolean, canSwitch: Boolean): String {
+    val state = if (pageLoaded) "播放页已打开，等了 15 秒仍未确认起播。" else "已等待 15 秒。"
+    return state + if (canSwitch) "可以重新加载或换个片源。" else "请重新加载或返回选集。"
 }
 
 internal fun dramaRequestErrorCopy(error: DramaRequestError): String = when (error) {

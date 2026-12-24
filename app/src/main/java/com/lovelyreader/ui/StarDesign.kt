@@ -18,6 +18,7 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.*
@@ -29,7 +30,11 @@ import com.lovelyreader.ui.video.*
 import kotlin.math.*
 
 internal val NightSky = Color(0xFF081322)
-internal val Cinema = Color(0xFF110F16)
+// The four destinations share the sky and the navigation rail. Paper belongs to the reader.
+internal val Cinema = NightSky
+internal val CampPanel = Color(0xFF142437)
+internal val CampRaised = Color(0xFF203449)
+internal val CampWarning = Color(0xFFFFB49E)
 internal val Gold = Color(0xFFFFDEAF)
 internal val Mist = Color(0xFFB8C7DA)
 internal val Rice = Color(0xFFFCF8EF)
@@ -46,6 +51,9 @@ internal val LocalStars = staticCompositionLocalOf<StarPreferences> { error("No 
 internal fun Word(value: String, size: Int, color: Color = Cloud, modifier: Modifier = Modifier,
                   lines: Int = 1, brush: Boolean = false, bold: Boolean = false, center: Boolean = false) {
     Text(value, modifier, color = color, fontSize = size.sp, lineHeight = (size * 1.35).sp,
+        style = if (brush && lines > 1) LocalTextStyle.current.copy(
+            lineBreak = androidx.compose.ui.text.style.LineBreak.Heading
+        ) else LocalTextStyle.current,
         fontFamily = when { brush -> BrushFont; size >= 17 -> StarBody; else -> FontFamily.Default },
         fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
         textAlign = if (center) TextAlign.Center else TextAlign.Start, maxLines = lines, overflow = TextOverflow.Ellipsis)
@@ -59,7 +67,7 @@ internal fun Orb(icon: ImageVector, title: String, tint: Color = Cloud, action: 
 internal fun StepOrb(icon: ImageVector, title: String, tint: Color, enabled: Boolean, action: () -> Unit) {
     Box(Modifier.size(48.dp).clip(CircleShape).campClick(enabled=enabled,action = action).padding(6.dp)
         .background(tint.copy(.08f), CircleShape).border(.8.dp, tint.copy(.23f), CircleShape),
-        contentAlignment = Alignment.Center) { Icon(icon, title, Modifier.size(20.dp), tint = tint) }
+        contentAlignment = Alignment.Center) { Icon(icon, title, Modifier.size(20.dp), tint = if(enabled) tint else tint.copy(.38f)) }
 }
 
 @Composable
@@ -81,7 +89,7 @@ internal fun Capsule(title: String, accent: Color, ink: Color, icon: ImageVector
 internal fun Section(title: String, actionText: String, foreground: Color = Cloud, action: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
         Word(title, 20, foreground, Modifier.weight(1f), bold = true)
-        Row(Modifier.clip(CircleShape).clickable(onClick = action).padding(vertical = 12.dp),
+        Row(Modifier.heightIn(min=48.dp).clip(CircleShape).campClick(action=action).padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Word(actionText, 13, foreground.copy(.8f))
             Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), foreground.copy(.8f))
@@ -89,7 +97,7 @@ internal fun Section(title: String, actionText: String, foreground: Color = Clou
     }
 }
 
-private val hues = listOf(0xFF174C45,0xFF162D56,0xFF803733,0xFF533859,0xFF1C547A,0xFF674027,
+internal val jacketHues = listOf(0xFF174C45,0xFF162D56,0xFF803733,0xFF533859,0xFF1C547A,0xFF674027,
     0xFF214B65,0xFF753D52,0xFF095C61,0xFF473269,0xFF714728,0xFF33492A).map { Color(it) }
 
 // Spine, foil stamping and mountain contours are drawn from the actual work's identity.
@@ -98,7 +106,7 @@ internal fun Foil(name: String, by: String = "", variant: Int = -1,
                   modifier: Modifier = Modifier, title: Boolean = true) {
     val design = remember(name,by,variant) { jacketDesign(name,by,variant) }
     val pattern = design.pattern
-    val hue = hues[design.palette]
+    val hue = jacketHues[design.palette]
     val phase = design.phase
     BoxWithConstraints(modifier.background(Brush.linearGradient(listOf(hue, hue.copy(alpha = .9f).compositeOver(Brass), Color(0xFF101A2B))))) {
         // Cache the cover paths at the displayed size.
@@ -249,7 +257,8 @@ internal fun Foil(name: String, by: String = "", variant: Int = -1,
 }
 
 @Composable
-internal fun Binding(book: Book, modifier: Modifier, override: Int? = null, flatShadow:Boolean=false) {
+internal fun Binding(book: Book, modifier: Modifier, override: Int? = null, flatShadow:Boolean=false,
+                     onArtwork: (suspend (android.graphics.Bitmap) -> Unit)? = null) {
     val prefs = LocalStars.current
     val style = override ?: prefs.style(book)
     val corners=RoundedCornerShape(4.dp)
@@ -270,8 +279,8 @@ internal fun Binding(book: Book, modifier: Modifier, override: Int? = null, flat
     }.clip(corners) else modifier.shadow(8.dp,corners,clip=true)
     Box(cover.background(Rice)) {
         when {
-            style == 6 -> PersonalJacket(book, prefs)
-            style < 0 && !book.coverUrl.isNullOrBlank() -> BookCoverImage(book.coverUrl, book.title,book.author,Modifier.fillMaxSize())
+            style == 6 -> PersonalJacket(book, prefs, onArtwork)
+            style < 0 && !book.coverUrl.isNullOrBlank() -> BookCoverImage(book.coverUrl, book.title,book.author,Modifier.fillMaxSize(), onArtwork=onArtwork)
             else -> Foil(book.title,book.author,style,modifier = Modifier.fillMaxSize())
         }
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(0f to Color.Black.copy(.3f),
@@ -305,28 +314,33 @@ internal fun NightScene(scene: Int, modifier: Modifier, animated: Boolean = true
         if (!still) {
             val t = rememberInfiniteTransition(label="星光")
             val phase = t.animateFloat(0f,1f,infiniteRepeatable(tween(9200,easing=LinearEasing)),label="星轨")
-            Canvas(Modifier.matchParentSize()) {
-                val p = phase.value
+            // Only redraw this layer. All 22 lights share one shader, even while travelling.
+            Box(Modifier.matchParentSize().graphicsLayer {}.drawWithCache {
                 val w = size.width
                 val h = size.height
-                repeat(58) { i ->
-                    val x = ((i*127)%61)/61f
-                    val y = ((i*83)%71)/71f
-                    val light = .5f+.49f*sin((i+p*18.85f))
-                    drawCircle(Cloud.copy(light), (.55f+.65f*light).dp.toPx(),Offset(w*x,h*y*.59f))
+                val stars = Array(58) { i -> Offset(w*((i*127)%61)/61f, h*.59f*((i*83)%71)/71f) }
+                val radius = 10.dp.toPx()
+                val halo = Brush.radialGradient(listOf(Color.Cyan, Color.Transparent), Offset.Zero, radius)
+                val tail = Offset(w*.22f,-h*.09f)
+                val streak = Brush.linearGradient(listOf(Color.Transparent, Cloud), tail, Offset.Zero)
+                onDrawBehind {
+                    val p = phase.value
+                    stars.forEachIndexed { i, where ->
+                        val light = .5f+.49f*sin(i + p*6f*PI.toFloat())
+                        drawCircle(Cloud.copy(light), (.55f+.65f*light).dp.toPx(),where)
+                    }
+                    if (p < .24f) translate(w*(1.12f-3.8f*p), h*(.08f+1.6f*p)) {
+                        drawLine(streak, tail, Offset.Zero, 1.2.dp.toPx(), alpha=((.24f-p)*28f).coerceIn(0f,1f))
+                    }
+                    if (scene == 0) repeat(22) { i ->
+                        val u = (i/22f+p)%1f
+                        val fade = (minOf(u,1f-u)*11f).coerceIn(0f,1f)
+                        translate(w*(.12f+.75f*u),h*(.45f-.135f*u+.034f*sin(u*2f*PI.toFloat()))) {
+                            drawCircle(halo, radius, Offset.Zero, alpha=.25f*fade*abs(cos(i+p*8f*PI.toFloat())))
+                        }
+                    }
                 }
-                if (p < .24f) {
-                    val end = Offset(w*(1.12f-3.8f*p),h*(.08f+1.6f*p))
-                    val start = end+Offset(w*.22f,-h*.09f)
-                    drawLine(Brush.linearGradient(listOf(Color.Transparent,Cloud),start,end),start,end,1.2.dp.toPx())
-                }
-                if (scene == 0) repeat(22) { i ->
-                    val u = (i/22f+p)%1f
-                    val c = Offset(w*(.12f+.75f*u),h*(.45f-.135f*u+.034f*sin(u*6.28f)))
-                    val radius = 10.dp.toPx()
-                    drawCircle(Brush.radialGradient(listOf(Color.Cyan.copy(.25f*abs(cos(i+p*25f))),Color.Transparent),c,radius), radius,c)
-                }
-            }
+            })
         }
     }
 }

@@ -39,6 +39,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.semantics.stateDescription
 import kotlin.math.roundToLong
+import kotlin.math.roundToInt
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -131,8 +134,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -247,13 +252,32 @@ internal fun DramaScreen(
         }
     }
 
+    fun showListing(title: VideoTitle) {
+        detailState.removeState("detail")
+        viewModel.openTitle(title)
+        detailOrigin = DramaPage.Home
+        page = DramaPage.Detail
+    }
+    LaunchedEffect(page, search, query) {
+        if (page == DramaPage.Home && !showDiagnostics) {
+            viewModel.takeCatalogueMatch(search)?.let(::showListing)
+        }
+    }
+    if (page == DramaPage.Home) {
+        androidx.compose.runtime.DisposableEffect(viewModel) {
+            onDispose { viewModel.cancelCataloguePick() }
+        }
+    }
+
     val sceneLevel = when (page) {
         DramaPage.Home -> if (rankingSearchOrigin) 2 else 0
         DramaPage.Detail -> 3
         DramaPage.Rankings, DramaPage.Downloads -> 1
         DramaPage.Player -> 4
     }
-    val target = modifier.campScene(page, sceneLevel, enabled=page!=DramaPage.Player && page!=DramaPage.Downloads, fullPage=true)
+    // The player owns its insets so the picture can use the whole window.
+    val target = (if (page == DramaPage.Player) modifier else modifier.safeDrawingPadding())
+        .campScene(page, sceneLevel, enabled=page!=DramaPage.Player, fullPage=true)
     when (page) {
         DramaPage.Home -> StarFilmFinder(
             rootStatus = rootStatus,
@@ -273,12 +297,9 @@ internal fun DramaScreen(
                 viewModel.submitSearch(queryText)
             },
             onRetrySearch = viewModel::retrySearch,
-            onOpenTitle = {
-                detailState.removeState("detail")
-                viewModel.openTitle(it)
-                detailOrigin = DramaPage.Home
-                page = DramaPage.Detail
-            },
+            onOpenTitle = ::showListing,
+            onPick = { viewModel.findCatalogueTitle(it.title,it.year) },
+            onEdit = viewModel::cancelCataloguePick,
             onOpenRankings = {
                 rankingSearchOrigin = false
                 page = DramaPage.Rankings
@@ -287,7 +308,7 @@ internal fun DramaScreen(
                 viewModel.refreshDownloads()
                 page = DramaPage.Downloads
             },
-            onShowDiagnostics = { showDiagnostics = true },
+            onShowDiagnostics = { viewModel.cancelCataloguePick(); showDiagnostics = true },
             listState = homeListState,
             modifier = target
         )
@@ -568,6 +589,8 @@ fun DramaPlayerScreen(
     onPlaybackPositionChanged: (Int, Long) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
+    val marks = remember(episodes) { episodeMarks(episodes) }
+    val playingLabel = playback.episode?.let { marks[it.id]?.label ?: it.label }
     val playbackUrl = playback.media?.playbackUrl
     var castRetry by remember { mutableStateOf(0) }
     var discoveredMedia by remember(playback.episode?.id, playbackUrl) {
@@ -835,7 +858,7 @@ fun DramaPlayerScreen(
         if (!isPosterPreview && dlnaRenderer == null && shouldConfigureCast(castableMedia)) {
             castController.setMedia(
                 media = castableMedia,
-                title = dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label),
+                title = dramaPlayerHeaderLabel(playback.titleName, playingLabel),
                 currentPositionMs = { latestPlayer?.currentPosition ?: 0L },
                 onRemotePlaybackStarted = { if (revision == selectionRevision) latestPlayer?.pause() },
                 onMessage = { if (revision == selectionRevision) castMessage = it },
@@ -885,14 +908,28 @@ fun DramaPlayerScreen(
         }
     }
 
+    // Retain a single PlayerView, its decoder and its surface when changing modes.
+    // A second window has its own insets and can steal the player from the inline view.
+    val fullscreen = showNativeFullscreen && player != null && !castingToTv && !isPosterPreview
+    val canControl = player != null && resumeApplied && !nativePlaybackError && !nativeBufferingTimedOut &&
+        !(nativeBuffering && player.currentPosition < 1500L)
+    BackHandler(enabled = fullscreen) { showNativeFullscreen = false }
+    if (fullscreen) {
+        val activity = context.findMainActivity()
+        DisposableEffect(activity) {
+            activity?.enterVideoImmersive()
+            onDispose { activity?.exitVideoImmersive() }
+        }
+    }
+    LaunchedEffect(castingToTv) { if (castingToTv) showNativeFullscreen = false }
+
     Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(cinemaScroll)
-            .background(if (lightsOut) Color.Black else Cinema),
+        modifier = modifier.fillMaxSize()
+            .then(if (fullscreen) Modifier else Modifier.safeDrawingPadding().verticalScroll(cinemaScroll))
+            .background(if (lightsOut || fullscreen) Color.Black else Cinema),
         verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
-        Row(
+        if (!fullscreen) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min=56.dp)
@@ -902,7 +939,7 @@ fun DramaPlayerScreen(
         ) {
             Orb(Icons.AutoMirrored.Outlined.ArrowBack,"返回",Gold,closePlayer)
             Text(
-                dramaPlayerHeaderLabel(playback.titleName, playback.episode?.label ?: playback.restoringEpisode),
+                dramaPlayerHeaderLabel(playback.titleName, playingLabel ?: playback.restoringEpisode),
                 modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                 style = MaterialTheme.typography.titleMedium.copy(fontSize=15.sp,lineHeight=19.sp),
                 color = Color.White,
@@ -914,9 +951,8 @@ fun DramaPlayerScreen(
                 if(lightsOut) "开灯" else "熄灯", Gold) { lightsOut = !lightsOut }
         }
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(if(lightsOut) (LocalConfiguration.current.screenHeightDp - 66).coerceAtLeast(160).dp else mediaHeight)
+            modifier = (if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
+                .height(if(lightsOut) (LocalConfiguration.current.screenHeightDp - 66).coerceAtLeast(160).dp else mediaHeight))
                 .background(Color.Black),
             contentAlignment = androidx.compose.ui.Alignment.Center
         ) {
@@ -988,10 +1024,11 @@ fun DramaPlayerScreen(
                 player != null -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
                     NativePlayerSurface(
                         player = player,
-                        onFullscreen = { showNativeFullscreen = true },
+                        onFullscreen = { showNativeFullscreen = !showNativeFullscreen },
                         onCheckpoint = { savePlaybackCheckpoint(null) },
-                        interactive = resumeApplied && !nativePlaybackError && !nativeBufferingTimedOut &&
-                            !(nativeBuffering && player.currentPosition < 1500L),
+                        immersive = fullscreen || lightsOut,
+                        fullscreen = fullscreen,
+                        interactive = canControl,
                         modifier = Modifier.fillMaxSize()
                     )
                     if (nativePlaybackError || nativeBufferingTimedOut) {
@@ -1020,8 +1057,13 @@ fun DramaPlayerScreen(
                     onSwitchSource = if (hasAlternativeSource) switchPlaybackSource else null
                 )
             }
+            if (fullscreen && (!canControl || playback.isLoading)) {
+                Box(Modifier.align(androidx.compose.ui.Alignment.TopCenter)) {
+                    FullscreenActions(exit = { showNativeFullscreen = false })
+                }
+            }
         }
-        if (!lightsOut) {
+        if (!lightsOut && !fullscreen) {
         if (!isPosterPreview && playback.episode != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),
                 verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
@@ -1078,12 +1120,13 @@ fun DramaPlayerScreen(
                 LazyRow(state=episodeScroll,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     items(episodes,key={it.id}){episode->
                         val active=episode.id==playback.episode?.id
+                        val mark = marks[episode.id]
                         Box(Modifier.widthIn(min=54.dp).height(49.dp).clip(RoundedCornerShape(13.dp))
                             .background(if(active)Gold else Color.White.copy(.09f))
-                            .semantics {contentDescription=if(active) "正在播放 ${episode.label}" else "播放 ${episode.label}"}
+                            .semantics {contentDescription=(if(active) "当前选择 " else "播放 ")+(mark?.label ?: episode.label)}
                             .campClick(enabled=!stoppingDlna) { if(!active) selectEpisode(episode) }.padding(horizontal=9.dp),
                             contentAlignment=androidx.compose.ui.Alignment.Center){
-                            Word(dramaEpisodeDisplayLabel(episode.label),15,if(active)Cinema else Color.White,bold=active)
+                            Word(mark?.chip ?: dramaEpisodeDisplayLabel(episode.label),15,if(active)Cinema else Color.White,bold=active)
                         }
                     }
                 }
@@ -1094,7 +1137,7 @@ fun DramaPlayerScreen(
                     item { Word("片源",14,Color.LightGray) }
                     items(sources,key={it.id}) { item ->
                         val chosen=item.id==selectedSource?.id
-                        Choice(item.label,chosen,true,Modifier.widthIn(max=180.dp)) {
+                        Choice(item.label,chosen,Modifier.widthIn(max=180.dp)) {
                             if(!chosen && playback.episode!=null && !stoppingDlna) selectSource(item)
                         }
                     }
@@ -1260,54 +1303,6 @@ fun DramaPlayerScreen(
             onDismiss = { showPlaybackHelp = false }
         )
     }
-    if (showNativeFullscreen && player != null) {
-        val activity = context.findMainActivity()
-        DisposableEffect(activity) {
-            activity?.enterVideoImmersive()
-            onDispose { activity?.exitVideoImmersive() }
-        }
-        Dialog(
-            onDismissRequest = { showNativeFullscreen = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            AndroidView(
-                factory = { viewContext ->
-                    PlayerView(viewContext).apply {
-                        this.player = player
-                        useController = true
-                        controllerAutoShow = true
-                        controllerHideOnTouch = nativePlayerControls().hideOnTouch
-                        controllerShowTimeoutMs = nativePlayerControls().showTimeoutMs
-                        setFullscreenButtonClickListener {
-                            showNativeFullscreen = false
-                        }
-                    }
-                },
-                update = { it.player = player },
-                modifier = Modifier.fillMaxSize().background(Color.Black)
-            )
-            if (nativePlaybackError || nativeBufferingTimedOut) {
-                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .82f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                PlayerProblemPanel(
-                    title = if (nativePlaybackError) "播放遇到问题" else "播放器加载较慢",
-                    message = if (nativePlaybackError) "当前片源暂时无法播放，请重试或选择其他片源。" else "等待超过 15 秒，可以重试或选择其他片源。",
-                    onRetry = retryCurrentPlayback,
-                    onSwitchSource = if (hasAlternativeSource) ({
-                        showNativeFullscreen = false
-                        switchPlaybackSource()
-                        Unit
-                    }) else null
-                )
-                }
-            } else if (nativeBuffering) {
-                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                PlayerLoadingIndicator("正在加载视频…")
-                }
-            }
-            }
-        }
-    }
 }
 
 @Composable
@@ -1359,7 +1354,7 @@ private fun PlayerProblemPanel(
     Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF1F1B25)),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF142436)),
         border = BorderStroke(1.dp, Gold.copy(.21f))
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -1459,15 +1454,26 @@ internal fun NativePlayerSurface(
     onCheckpoint: () -> Unit = {},
     modifier: Modifier = Modifier,
     immersive: Boolean = false,
+    fullscreen: Boolean = false,
     interactive: Boolean
 ) {
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    var video by remember(player) { mutableStateOf(player.videoSize) }
+    var manualScale by remember(player) { mutableStateOf<Float?>(null) }
+    val fill = screenFillScale(video.width, video.height, video.pixelWidthHeightRatio, viewport.width, viewport.height)
+    val automatic = fullscreen && fillByDefault(
+        video.width, video.height, video.pixelWidthHeightRatio, viewport.width, viewport.height
+    )
+    val scale = if (!fullscreen) 1f else manualScale ?: if (automatic) fill ?: 1f else 1f
+    val filled = scale > 1f && scale == fill
+    val magnification = if (filled) 1f else scale.coerceIn(1f, MAX_MANUAL_ZOOM)
     var positionMs by remember(player) { mutableStateOf(player.currentPosition.coerceAtLeast(0L)) }
     var durationMs by remember(player) { mutableStateOf(player.duration.coerceAtLeast(0L)) }
     var seekable by remember(player) { mutableStateOf(player.isCurrentMediaItemSeekable) }
     var isPlaying by remember(player) { mutableStateOf(player.isPlaying) }
     var draggedProgress by remember(player, immersive, interactive) { mutableStateOf<Float?>(null) }
     var dragOrigin by remember(player, immersive, interactive) { mutableStateOf<Long?>(null) }
-    var controls by remember(player, immersive) { mutableStateOf(true) }
+    var controls by remember(player, immersive, fullscreen, interactive) { mutableStateOf(true) }
     val checkpoint by rememberUpdatedState(onCheckpoint)
     fun seekTo(target: Long) {
         val duration = player.duration
@@ -1480,6 +1486,7 @@ internal fun NativePlayerSurface(
     DisposableEffect(player, immersive) {
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
+                video = player.videoSize
                 isPlaying = player.isPlaying
                 durationMs = player.duration.coerceAtLeast(0L)
                 seekable = player.isCurrentMediaItemSeekable
@@ -1512,25 +1519,45 @@ internal fun NativePlayerSurface(
     var hint by remember(player) { mutableStateOf<Pair<Long,String>?>(null) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     LaunchedEffect(hint) { if (hint!=null) { delay(870); hint=null } }
-    LaunchedEffect(immersive, controls, isPlaying, draggedProgress != null, quick) {
-        if (immersive && isPlaying && controls && draggedProgress == null && !quick) {
-            delay(3500)
+    LaunchedEffect(isPlaying) { if (!isPlaying) controls = true }
+    val accessibility = androidx.compose.ui.platform.LocalAccessibilityManager.current
+    LaunchedEffect(immersive, fullscreen, controls, isPlaying, draggedProgress != null, quick, manualScale, interactive, accessibility) {
+        if (immersive && interactive && isPlaying && controls && draggedProgress == null && !quick) {
+            val timeout = if (fullscreen) 4200L else 3500L
+            delay(accessibility?.calculateRecommendedTimeoutMillis(timeout, true, true, true) ?: timeout)
             controls = false
         }
-        if (!isPlaying) controls = true
     }
-    Box(modifier = modifier.background(Color.Black)) {
+    Box(modifier = modifier.background(Color.Black).clipToBounds().onSizeChanged { viewport = it }) {
         AndroidView(
             factory = { viewContext ->
                 PlayerView(viewContext).apply {
                     this.player = player
                     useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    layoutParams = android.widget.FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, android.view.Gravity.CENTER
+                    )
                 }
             },
-            update = { it.player = player },
-            modifier = Modifier.fillMaxSize()
+            update = { surface ->
+                if (surface.player !== player) surface.player = player
+                val mode = if (filled) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                if (surface.resizeMode != mode) surface.resizeMode = mode
+            },
+            onRelease = { it.player = null },
+            // Enlarge only the centred picture. Its controls, insets and gesture
+            // coordinates stay in window space, including for hard-coded bars.
+            modifier = Modifier.fillMaxSize().layout { measurable, bounds ->
+                val width = bounds.maxWidth
+                val height = bounds.maxHeight
+                val picture = measurable.measure(Constraints.fixed(
+                    (width * magnification).roundToInt(), (height * magnification).roundToInt()
+                ))
+                layout(width, height) {
+                    picture.place((width - picture.width) / 2, (height - picture.height) / 2)
+                }
+            }
         )
         // Keep the surface attached for Media3 preparation. Do not expose a
         // hidden seek bar, a false zero duration or gesture targets under the cover.
@@ -1619,14 +1646,15 @@ internal fun NativePlayerSurface(
             else -> hint?.second
         }
         if(badge!=null) Word(badge,14,Gold,Modifier.align(androidx.compose.ui.Alignment.TopCenter)
-            .padding(top=12.dp).campScene(hint?.first ?: 0L)
-            .background(Color.Black.copy(.76f),RoundedCornerShape(20.dp)).padding(horizontal=16.dp,vertical=7.dp)
+            .padding(top=if (fullscreen) 66.dp else 12.dp).campScene(when { quick->"quick"; draggedProgress!=null->"scrub"; else->hint?.first ?: 0L })
+            .background(com.lovelyreader.ui.NightSky.copy(.88f),RoundedCornerShape(20.dp)).padding(horizontal=16.dp,vertical=7.dp)
             .semantics { if (draggedProgress == null) liveRegion = LiveRegionMode.Polite })
         if (controls) Box(
             modifier = Modifier
                 .align(androidx.compose.ui.Alignment.BottomCenter)
                 .fillMaxWidth().campScene(controls,enabled=immersive)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xEE000000))))
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xF006101E))))
+                .then(if (fullscreen) Modifier.safeDrawingPadding() else Modifier)
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             val elapsed=formatVideoTime(if(draggedProgress!=null) (progress*durationMs).toLong() else positionMs)
@@ -1651,7 +1679,7 @@ internal fun NativePlayerSurface(
                     },
                     enabled = seekable && durationMs > 0L,
                     colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
+                        thumbColor = Gold,
                         activeTrackColor = Gold,
                         inactiveTrackColor = Color.White.copy(alpha = .42f),
                         disabledThumbColor = Color.White.copy(alpha = .5f),
@@ -1680,8 +1708,9 @@ internal fun NativePlayerSurface(
                         Icon(
                             if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                             contentDescription = if (isPlaying) "暂停" else "播放",
-                            tint = Color.White,
-                            modifier = Modifier.size(30.dp).campScene(isPlaying, animateInitial=false)
+                            tint = com.lovelyreader.ui.NightSky,
+                            modifier = Modifier.size(38.dp).background(Gold,androidx.compose.foundation.shape.CircleShape)
+                                .padding(6.dp).campScene(isPlaying, animateInitial=false)
                         )
                     }
                     IconButton(enabled = seekable && durationMs > 0, onClick = { seekTo(player.currentPosition + 5_000L) }) {
@@ -1693,8 +1722,21 @@ internal fun NativePlayerSurface(
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = onFullscreen) {
+                    if (!fullscreen) IconButton(onClick = onFullscreen) {
                         Icon(Icons.Outlined.Fullscreen, contentDescription = "全屏", tint = Color.White)
+                    }
+                }
+            }
+        }
+        if (fullscreen && controls) {
+            Box(Modifier.align(androidx.compose.ui.Alignment.TopCenter).campScene(controls)) {
+                FullscreenActions(onFullscreen, scale, fill) { next ->
+                    manualScale = next
+                    hint = System.nanoTime() to when {
+                        next == 1f -> "已显示完整画面"
+                        next == fill -> "已居中铺满 · 边缘有裁切"
+                        scale == 1f -> "居中放大 · 字幕可能被裁切"
+                        else -> "画面  ${(next * 100).roundToInt()}%"
                     }
                 }
             }
@@ -1861,8 +1903,9 @@ private fun SitePlayerWebView(
         }
         SitePlayerFeedback.Slow -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .90f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
             PlayerProblemPanel(
-                title = "播放器加载较慢",
-                message = "等待超过 15 秒，可以重试或选择其他片源。",
+                title = if (entryPageFinished) "暂未收到视频" else "播放器加载较慢",
+                message = playerWaitMessage(entryPageFinished, hasAlternativeSource),
+                retryLabel = "重新加载",
                 onRetry = { retryKey++ },
                 onSwitchSource = if (hasAlternativeSource) ({ onSwitchSource(); Unit }) else null
             )

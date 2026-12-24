@@ -60,6 +60,13 @@ internal class StarPreferences(private val context: Context) {
         lastBook = id
         prefs.edit().putString("lastBook",id).apply()
     }
+    fun lastChapter(id: String): String? = prefs.getString("chapter:$id", null)
+    fun rememberChapter(id: String, page: Int, offset: Int, label: String?) {
+        val value = label?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            positionKey(page, offset) + it.take(100)
+        }
+        if (lastChapter(id) != value) prefs.edit().putString("chapter:$id", value).apply()
+    }
     fun style(book: Book): Int {
         @Suppress("UNUSED_VARIABLE") val revision = edition
         return prefs.getInt("jacket:" + book.id,-1)
@@ -72,7 +79,7 @@ internal class StarPreferences(private val context: Context) {
     fun forget(book: Book) {
         if (lastBook == book.id) rememberBook(null)
         cover(book).delete()
-        prefs.edit().remove("jacket:" + book.id).apply()
+        prefs.edit().remove("jacket:" + book.id).remove("chapter:" + book.id).apply()
         edition++
     }
     suspend fun writeJacket(book: Book, uri: Uri) {
@@ -109,15 +116,18 @@ internal fun Context.fileTitle(uri: Uri, fallback: String): String = contentReso
 internal fun Context.tip(msg: String) = Toast.makeText(this,msg,Toast.LENGTH_SHORT).show()
 
 @Composable
-internal fun PersonalJacket(book: Book, prefs: StarPreferences) {
-    val image by key(book.id, prefs.edition) { produceState<ImageBitmap?>(null) {
+internal fun PersonalJacket(book: Book, prefs: StarPreferences, onArtwork: (suspend (Bitmap) -> Unit)? = null) {
+    val image by key(book.id, prefs.edition) { produceState<Bitmap?>(null) {
         value = withContext(Dispatchers.IO) {
-            runCatching { prefs.cover(book).openRead().use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }.getOrNull()
+            runCatching { prefs.cover(book).openRead().use { BitmapFactory.decodeStream(it) } }.getOrNull()
         }
     } }
     val bitmap = image
     if (bitmap == null) Foil(book.title,book.author,modifier=Modifier.fillMaxSize())
-    else Image(bitmap,book.title,Modifier.fillMaxSize(),contentScale = ContentScale.Crop)
+    else {
+        if (onArtwork != null) LaunchedEffect(bitmap, onArtwork) { onArtwork(bitmap) }
+        Image(bitmap.asImageBitmap(),book.title,Modifier.fillMaxSize(),contentScale = ContentScale.Crop)
+    }
 }
 
 @Composable
@@ -138,18 +148,18 @@ internal fun ManageBook(book: Book, onDismiss: () -> Unit, onRemove: () -> Unit)
             finally { saving=false }
         }
     }
-    if (remove) AlertDialog(containerColor=Rice,titleContentColor=Pine,textContentColor=Pine,onDismissRequest={remove=false},title={Text("从书架移除《${book.title}》？")},
+    if (remove) AlertDialog(containerColor=NightSky,titleContentColor=Cloud,textContentColor=Cloud,onDismissRequest={remove=false},title={Text("从书架移除《${book.title}》？")},
         text={Text("这本书的阅读进度、书签和离线正文也会移除。设备上的原文件会保留。")},
-        confirmButton={TextButton(onClick=onRemove){Word("确认移除",15,Color(0xFF9D4640),bold=true)}},
-        dismissButton={TextButton(onClick={remove=false}){Word("取消",15,Jade)}})
-    else CampSheet("书籍装帧",false,{ if(!saving) onDismiss() }) {
+        confirmButton={TextButton(onClick=onRemove){Word("确认移除",15,CampWarning,bold=true)}},
+        dismissButton={TextButton(onClick={remove=false}){Word("取消",15,Gold)}})
+    else CampSheet("书籍装帧",true,{ if(!saving) onDismiss() }) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(18.dp)) {
                 Binding(book,Modifier.size(106.dp,151.dp).campScene(choice, animateInitial=false),choice)
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp)) {
-                    Word(book.title,20,Pine,lines=4,bold=true)
-                    Word(book.author,14,Jade,lines=2)
-                    TextButton(enabled=!saving,onClick={upload.launch(arrayOf("image/*"))}){Word("选择自己的图片",14,Jade,lines=2)}
+                    Word(book.title,20,Cloud,lines=4,bold=true)
+                    Word(book.author,14,Gold,lines=2)
+                    TextButton(enabled=!saving,onClick={upload.launch(arrayOf("image/*"))}){Word("选择自己的图片",14,Gold,lines=2)}
                 }
             }
             val labels=listOf("青枝","星仪","晚山","夜城","灯塔","月相")
@@ -157,22 +167,22 @@ internal fun ManageBook(book: Book, onDismiss: () -> Unit, onRemove: () -> Unit)
                 labels.indices.chunked(3).forEach { options ->
                     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                         options.forEach { i ->
-                            Column(Modifier.weight(1f).clip(CardForm).background(if(choice==i) Jade.copy(.12f) else Color.Transparent)
+                            Column(Modifier.weight(1f).clip(CardForm).background(if(choice==i) Gold.copy(.12f) else Color.Transparent)
                                 .semantics { selected = choice==i }.campClick(role=androidx.compose.ui.semantics.Role.RadioButton) {choice=i}.padding(7.dp),
                                 horizontalAlignment=Alignment.CenterHorizontally) {
                                 Foil(book.title,book.author,i,modifier=Modifier.size(48.dp,68.dp),title=false)
-                                Word(labels[i],13,if(choice==i) Jade else Pine,Modifier.padding(top=5.dp),bold=choice==i)
+                                Word(labels[i],13,if(choice==i) Gold else Cloud,Modifier.padding(top=5.dp),bold=choice==i)
                             }
                         }
                     }
                 }
             }
-            Capsule(if(saving)"正在保存…" else "保存封面",Jade,Cloud,modifier=Modifier.fillMaxWidth()){
+            Capsule(if(saving)"正在保存…" else "保存封面",Gold,NightSky,modifier=Modifier.fillMaxWidth()){
                 if(!saving){prefs.setStyle(book,choice);onDismiss()}
             }
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                TextButton(onClick={choice=-1}){Word("默认装帧",14,Jade)}
-                TextButton(enabled=!saving,onClick={remove=true}){Word("移出书架",14,Color(0xFF9D4640))}
+                TextButton(onClick={choice=-1}){Word("默认装帧",14,Gold)}
+                TextButton(enabled=!saving,onClick={remove=true}){Word("移出书架",14,CampWarning)}
             }
         }
     }

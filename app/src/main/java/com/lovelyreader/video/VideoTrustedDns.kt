@@ -18,10 +18,6 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 
 enum class TrustedDnsFallbackReason {
     INVALID_SYSTEM_ANSWER,
@@ -59,39 +55,12 @@ internal fun trustedVideoFailureType(error: Throwable): String =
 /** Official AliDNS recursive resolver IPv4 bootstrap addresses; only used to reach dns.alidns.com over TLS. */
 internal fun trustedDnsBootstrapAddresses(): List<String> = listOf("223.5.5.5", "223.6.6.6")
 
-/**
- * Builds the transport URL for a trusted address. The request host is restored as the Host
- * header and TLS SNI/verification below, so the system resolver is never consulted for the
- * affected host while the public URL identity remains unchanged to the server.
- */
-internal fun trustedAddressUrl(url: URL, address: InetAddress): URL {
-    val host = address.hostAddress ?: throw UnknownHostException("可信 DNS 地址为空")
-    val formattedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
-    return URL(url.protocol, formattedHost, url.port, url.file)
-}
-
 /** Parses only a literal IPv4 answer; a resolver payload must never trigger another system DNS lookup. */
 internal fun parseTrustedIpv4Address(raw: String): InetAddress? {
     val octets = raw.trim().split('.')
     if (octets.size != 4) return null
     val bytes = octets.map { it.toIntOrNull()?.takeIf { value -> value in 0..255 } ?: return null }
     return InetAddress.getByAddress(bytes.map(Int::toByte).toByteArray())
-}
-
-/**
- * The provider's edge accepts TLS 1.2 but can abort a TLS 1.3 negotiation with
- * `SSLProtocolException`. Browsers retry with a compatible protocol; the address-pinned fallback
- * has no browser retry layer, so constrain only this fallback socket to TLS 1.2. Certificate
- * verification and hostname/SNI handling remain unchanged.
- */
-internal fun configureTrustedVideoTlsSocket(socket: java.net.Socket): java.net.Socket {
-    if (socket is SSLSocket) {
-        val supported = socket.supportedProtocols.toSet()
-        if ("TLSv1.2" in supported) {
-            socket.enabledProtocols = arrayOf("TLSv1.2")
-        }
-    }
-    return socket
 }
 
 /**
@@ -325,12 +294,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
 
     private fun newDnsResolver(timeoutMillis: Int, closeOnCancellation: Boolean) = TrustedVideoDnsResolver(
         openBootstrapConnection = { resolverUrl, bootstrapAddress ->
-            TrustedAddressHttpsConnectionFactory(
-                "dns.alidns.com",
-                listOf(bootstrapAddress),
-                timeoutMillis,
-                plainSocketFactory = ::createActiveNetworkSocket
-            )(resolverUrl)
+            VideoAddressConnection(resolverUrl, "dns.alidns.com", listOf(bootstrapAddress), sockets())
         },
         openHostnameConnection = { resolverUrl ->
             resolverUrl.openConnection() as java.net.HttpURLConnection
@@ -414,7 +378,6 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
             connectTimeoutMillis = if (interactive) SEARCH_CONNECT_TIMEOUT_MILLIS else TRUSTED_TARGET_CONNECT_TIMEOUT_MILLIS,
             readTimeoutMillis = if (interactive) SEARCH_READ_TIMEOUT_MILLIS else TRUSTED_TARGET_READ_TIMEOUT_MILLIS,
             closeOnCancellation = interactive,
-            plainSocketFactory = ::createActiveNetworkSocket,
             action = action
         )
     }
@@ -434,7 +397,6 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
             connectTimeoutMillis = if (interactive) SEARCH_CONNECT_TIMEOUT_MILLIS else SYSTEM_TARGET_CONNECT_TIMEOUT_MILLIS,
             readTimeoutMillis = if (interactive) SEARCH_READ_TIMEOUT_MILLIS else SYSTEM_TARGET_READ_TIMEOUT_MILLIS,
             closeOnCancellation = interactive,
-            plainSocketFactory = ::createActiveNetworkSocket,
             action = action
         )
     }
@@ -445,7 +407,6 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
         closeOnCancellation: Boolean,
-        plainSocketFactory: () -> Socket,
         action: suspend (com.lovelyreader.source.HttpTextClient) -> T
     ): T {
         val host = URI(url).host ?: throw UnknownHostException("无效片源主机")
@@ -457,13 +418,11 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
             minimumIntervalMillis = 500,
             connectTimeoutMillis = connectTimeoutMillis,
             readTimeoutMillis = readTimeoutMillis,
-            connectionFactory = TrustedAddressHttpsConnectionFactory(
-                hostname = host,
-                addresses = orderedAddresses,
-                connectTimeoutMillis = connectTimeoutMillis,
-                plainSocketFactory = plainSocketFactory
-            ),
+            connectionFactory = { target ->
+                VideoAddressConnection(target, host, orderedAddresses, sockets(), useCookies = true)
+            },
             responseInspector = ::inspectVideoHttpResponse,
+            redirectInspector = ::requireSameOriginVideoSearchRedirect,
             closeConnectionOnCancellation = closeOnCancellation
         )
         return try {
@@ -498,93 +457,16 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         }
     }
 
-    /** Bind fallback sockets to the same active Android Network used for DNS preflight. */
-    private fun createActiveNetworkSocket(): Socket {
-        val manager = appContext.getSystemService(ConnectivityManager::class.java)
-        return manager?.activeNetwork?.socketFactory?.createSocket() ?: Socket()
-    }
-}
+    private fun sockets(): javax.net.SocketFactory =
+        appContext.getSystemService(ConnectivityManager::class.java)?.activeNetwork?.socketFactory
+            ?: javax.net.SocketFactory.getDefault()
 
-/**
- * Connects to a DNS address selected by the trusted resolver while preserving the URL hostname
- * for TLS SNI and the platform's default certificate/hostname verification.
- */
-private class TrustedAddressHttpsConnectionFactory(
-    private val hostname: String,
-    private val addresses: List<InetAddress>,
-    private val connectTimeoutMillis: Int,
-    private val plainSocketFactory: () -> Socket = { Socket() }
-) : (URL) -> java.net.HttpURLConnection {
-    override fun invoke(url: URL): java.net.HttpURLConnection {
-        requireTrustedVideoHttpsUrl(url.toString())
-        val transportUrl = addresses.firstOrNull()?.let { trustedAddressUrl(url, it) } ?: url
-        val connection = transportUrl.openConnection() as java.net.HttpURLConnection
-        connection.setRequestProperty("Host", hostname)
-        if (connection is HttpsURLConnection) {
-            connection.sslSocketFactory = AddressBoundSniSocketFactory(
-                delegate = HttpsURLConnection.getDefaultSSLSocketFactory(),
-                hostname = hostname,
-                addresses = addresses,
-                connectTimeoutMillis = connectTimeoutMillis,
-                plainSocketFactory = plainSocketFactory
-            )
-            val platformVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
-            connection.hostnameVerifier = HostnameVerifier { _, session ->
-                platformVerifier.verify(hostname, session)
-            }
-        }
-        return connection
-    }
-}
-
-private class AddressBoundSniSocketFactory(
-    private val delegate: SSLSocketFactory,
-    private val hostname: String,
-    private val addresses: List<InetAddress>,
-    private val connectTimeoutMillis: Int,
-    private val plainSocketFactory: () -> Socket
-) : SSLSocketFactory() {
-    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
-    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
-    /**
-     * HttpsURLConnection implementations are allowed to use the no-arg factory method and
-     * connect the returned socket later. Returning an unbound delegate socket here would make
-     * that later connect resolve the poisoned transport URL again (and lose the trusted SNI
-     * route). HTTPS video URLs are restricted to the default port, so bind this path eagerly.
-     */
-    override fun createSocket(): Socket = connectTrusted(443)
-    override fun createSocket(host: String, port: Int): Socket = connectTrusted(port)
-    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = connectTrusted(port)
-    override fun createSocket(host: InetAddress, port: Int): Socket = connectTrusted(port)
-    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = connectTrusted(port)
-    override fun createSocket(socket: Socket, host: String, port: Int, autoClose: Boolean): Socket {
-        runCatching { socket.close() }
-        return connectTrusted(port)
-    }
-
-    private fun connectTrusted(port: Int): Socket {
-        var lastError: Throwable? = null
-        addresses.take(MAX_ADDRESS_ATTEMPTS).forEach { address ->
-            val plain = plainSocketFactory()
-            var handedOff = false
-            try {
-                plain.connect(InetSocketAddress(address, port), connectTimeoutMillis)
-                val secure = configureTrustedVideoTlsSocket(
-                    delegate.createSocket(plain, hostname, port, true)
-                )
-                handedOff = true
-                return secure
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                if (error is IOException) {
-                    lastError = error
-                } else {
-                    throw error
-                }
-            } finally {
-                if (!handedOff) runCatching { plain.close() }
-            }
-        }
-        throw lastError ?: UnknownHostException(hostname)
+    suspend fun catalogueHop(url: String, trusted: Boolean): CatalogueHop {
+        val target = requireTrustedVideoHttpsUrl(url)
+        val addresses = if (trusted) resolveWithAliDns(target.host, true)
+            else preflightSelection(url).usableAddresses
+        val safe = selectTrustedDnsAddresses(target.host, addresses).usableAddresses
+        if (safe.isEmpty()) throw UnknownHostException("片源未返回可用公网地址")
+        return catalogueRequest(VideoAddressConnection(target, target.host, safe.take(SEARCH_MAX_ADDRESSES), sockets()))
     }
 }

@@ -324,6 +324,25 @@ class DramaViewModel(
         }
     }
 
+    // Only a single, explicit catalogue pick can take this shortcut. A manual query,
+    // a retry, or leaving the finder must never open a detail screen on its own.
+    private var cataloguePick: Pair<String, Int>? = null
+
+    internal fun findCatalogueTitle(title: String, year: Int?) {
+        search(title, recordHistory = true)
+        cataloguePick = year?.let { title.trim() to it }
+    }
+
+    internal fun cancelCataloguePick() { cataloguePick = null }
+
+    internal fun takeCatalogueMatch(current: DramaSearchUiState): VideoTitle? {
+        val (title, year) = cataloguePick ?: return null
+        if (current !== searchResults.value || current.isLoading) return null
+        cancelCataloguePick()
+        if (title != searchQuery.value.trim() || current.error != null || current.canRetry) return null
+        return exactCatalogueResult(title, year, current.results)
+    }
+
     /** Records a deliberate search before starting its network request. */
     fun submitSearch(query: String) {
         search(query, recordHistory = true)
@@ -339,6 +358,7 @@ class DramaViewModel(
     }
 
     private fun search(query: String, recordHistory: Boolean) {
+        if (recordHistory) cancelCataloguePick()
         _searchQuery.value = query
         pendingSearchQuery = null
         searchJob?.cancel()
@@ -371,7 +391,28 @@ class DramaViewModel(
         searchJob = scope.launch {
             val result = runCatchingCancellable {
                 withTimeout(searchTimeoutMillis.coerceAtLeast(1L)) {
-                    searchGate.withLock { adapter.search(root, trimmedQuery) }
+                    searchGate.withLock {
+                        val generation = rootRequest
+                        try {
+                            adapter.search(root, trimmedQuery)
+                        } catch (failure: Exception) {
+                            // A move while the app is open can invalidate both a cached homepage
+                            // and its form action. Discover once, then submit a fresh form only to
+                            // a different, verified catalogue. Never replay a redirecting POST.
+                            val resolver = rootResolver
+                            if (resolver == null || failure is kotlinx.coroutines.CancellationException ||
+                                failure is com.lovelyreader.video.VideoHttpResponseException ||
+                                (failure !is java.io.IOException && failure !is IllegalArgumentException) ||
+                                request != searchRequest || rootStatus.value.isRefreshing) throw failure
+                            val refreshed = resolver.resolve()
+                            val next = refreshed.root
+                            if (generation != rootRequest || request != searchRequest ||
+                                refreshed.status != com.lovelyreader.video.VideoRootResolutionStatus.RESOLVED ||
+                                next == null || next.url == root.url) throw failure
+                            _rootStatus.value = refreshed.toUiState()
+                            adapter.search(next, trimmedQuery)
+                        }
+                    }
                 }
             }
             if (request == searchRequest) {
@@ -401,6 +442,7 @@ class DramaViewModel(
 
     /** Repeats the last search without treating the prior failure as an empty catalogue. */
     fun retrySearch() {
+        cancelCataloguePick()
         val query = searchQuery.value.trim()
         if (query.isBlank()) return
         if (rootStatus.value.root == null) {

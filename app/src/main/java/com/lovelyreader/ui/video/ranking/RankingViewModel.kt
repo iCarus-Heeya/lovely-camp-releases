@@ -27,7 +27,8 @@ import kotlinx.coroutines.launch
 data class RankingSearchIntent(
     val canonicalId: String,
     val displayTitle: String,
-    val aliases: List<String>
+    val aliases: List<String>,
+    val releaseYear: Int? = null
 )
 
 sealed interface RankingUiState {

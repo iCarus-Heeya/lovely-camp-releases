@@ -4,8 +4,16 @@ import android.graphics.BitmapFactory
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.view.WindowInsets
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
+import androidx.compose.ui.platform.ComposeView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.lovelyreader.ui.video.FullscreenActions
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -25,6 +33,10 @@ class MainActivity : ComponentActivity() {
     private var splashScreen: androidx.core.splashscreen.SplashScreen? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: android.webkit.WebChromeClient.CustomViewCallback? = null
+    private var webBack: OnBackPressedCallback? = null
+    private var originalCutoutMode: Int? = null
+    private var previousBehavior: Int? = null
+    private var previousOrientation: Int? = null
     @Volatile
     private var appReady = false
 
@@ -33,20 +45,64 @@ class MainActivity : ComponentActivity() {
         callback: android.webkit.WebChromeClient.CustomViewCallback? = null
     ) {
         if (fullscreenView != null) exitVideoFullscreen()
-        val behavior = videoFullscreenBehavior()
-        fullscreenView = view
         fullscreenCallback = callback
-        requestedOrientation = if (behavior.preferLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val host = object : FrameLayout(this@MainActivity) {
+            private val toolbar = ComposeView(context).apply {
+                setContent { FullscreenActions(exit = { exitVideoFullscreen() }) }
+            }
+            private val hide = Runnable { toolbar.visibility = View.INVISIBLE }
+            private val accessibility = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+
+            init {
+                setBackgroundColor(android.graphics.Color.BLACK)
+                addView(view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+                addView(toolbar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+            }
+
+            private fun showTools() {
+                removeCallbacks(hide)
+                toolbar.visibility = View.VISIBLE
+                if (accessibility?.isTouchExplorationEnabled != true) postDelayed(hide, 4200L)
+            }
+
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                showTools()
+            }
+
+            override fun onDetachedFromWindow() {
+                removeCallbacks(hide)
+                super.onDetachedFromWindow()
+            }
+
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) removeCallbacks(hide)
+                val handled = super.dispatchTouchEvent(event)
+                if (isAttachedToWindow && (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL)) showTools()
+                return handled
+            }
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-        setVideoSystemBars(hidden = behavior.hideSystemBars)
-        addContentView(view, android.view.ViewGroup.LayoutParams(-1, -1))
+        fullscreenView = host
+        webBack = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = exitVideoFullscreen()
+        }.also { onBackPressedDispatcher.addCallback(this, it) }
+        enterVideoImmersive()
+        addContentView(host, ViewGroup.LayoutParams(-1, -1))
     }
 
     fun enterVideoImmersive() {
+        if (previousOrientation == null) previousOrientation = requestedOrientation
+        // Only overlay controls avoid the camera cutout. The picture stays centred
+        // even on a display with an asymmetric left or right inset.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            if (originalCutoutMode == null) originalCutoutMode = attrs.layoutInDisplayCutoutMode
+            attrs.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
         val behavior = videoFullscreenBehavior()
         requestedOrientation = if (behavior.preferLandscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -58,35 +114,40 @@ class MainActivity : ComponentActivity() {
     }
 
     fun exitVideoImmersive() {
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        requestedOrientation = previousOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        previousOrientation = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) originalCutoutMode?.let { mode ->
+            window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = mode }
+            originalCutoutMode = null
+        }
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         setVideoSystemBars(hidden = false)
     }
 
     fun exitVideoFullscreen(notifyPage: Boolean = true) {
-        fullscreenView?.let { view ->
-            (view.parent as? android.view.ViewGroup)?.removeView(view)
-        }
+        val host = fullscreenView as? FrameLayout ?: return
         fullscreenView = null
+        webBack?.remove()
+        webBack = null
+        (host.parent as? ViewGroup)?.removeView(host)
+        host.removeAllViews()
         val callback = fullscreenCallback
         fullscreenCallback = null
         exitVideoImmersive()
         if (notifyPage) callback?.onCustomViewHidden()
     }
 
-    @Suppress("DEPRECATION")
     private fun setVideoSystemBars(hidden: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (hidden) window.insetsController?.hide(WindowInsets.Type.systemBars())
-            else window.insetsController?.show(WindowInsets.Type.systemBars())
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (Build.VERSION.SDK_INT < 35) WindowCompat.setDecorFitsSystemWindows(window, !hidden)
+        if (hidden) {
+            if (previousBehavior == null) previousBehavior = controller.systemBarsBehavior
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         } else {
-            window.decorView.systemUiVisibility = if (hidden) {
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-            } else {
-                View.SYSTEM_UI_FLAG_VISIBLE
-            }
+            controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            previousBehavior?.let { controller.systemBarsBehavior = it }
+            previousBehavior = null
         }
     }
 

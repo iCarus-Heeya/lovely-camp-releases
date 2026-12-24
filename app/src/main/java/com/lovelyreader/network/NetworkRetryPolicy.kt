@@ -26,6 +26,7 @@ suspend fun <T> retryNetwork(
     policy: NetworkRetryPolicy = NetworkRetryPolicy(),
     request: suspend () -> T,
     onRetry: (attempt: Int, delayMillis: Long, error: Throwable) -> Unit = { _, _, _ -> },
+    retryable: (Throwable) -> Boolean = ::isTransientNetworkFailure,
     wait: suspend (Long) -> Unit = { delay(it) }
 ): T {
     var attempt = 1
@@ -35,7 +36,7 @@ suspend fun <T> retryNetwork(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            if (!isTransientNetworkFailure(error) || attempt >= policy.maxAttempts) throw error
+            if (!retryable(error) || attempt >= policy.maxAttempts) throw error
             val retryAttempt = attempt
             val delayMillis = policy.delayFor(retryAttempt)
             onRetry(retryAttempt, delayMillis, error)

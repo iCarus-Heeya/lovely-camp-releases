@@ -202,6 +202,44 @@ class AndroidVideoPageFetcherNetworkTest {
         assertTrue(fetcher.diagnostics().any { it.detail.contains("地址均不可达") })
     }
 
+    @Test
+    fun `peer identity rejection tries each route once without slow network retry or TCP noise`() = runTest {
+        fun rejected(): Nothing = throw TrustedVideoTargetException(
+            "target", javax.net.ssl.SSLPeerUnverifiedException("private information")
+        )
+        val fallback = FakeTrustedVideoDnsFallback(
+            selection = mixedSystemAnswer,
+            systemGetResult = { rejected() },
+            trustedGetResult = { rejected() }
+        )
+        val fetcher = AndroidVideoPageFetcher(
+            client = unusableDefaultClient(),
+            trustedDnsFallback = fallback,
+            connectivityProbe = object : VideoHostConnectivityProbe {
+                override suspend fun inspect(url: String): List<String> = error("peer failure is not a TCP timeout")
+            }
+        )
+        val failure = runCatching { fetcher.get("https://www.88ystv.net/search/?wd=private") }.exceptionOrNull()
+        assertTrue(failure?.cause is javax.net.ssl.SSLPeerUnverifiedException)
+        assertEquals(1, fallback.systemGetCalls)
+        assertEquals(1, fallback.trustedGetCalls)
+        assertTrue(fetcher.diagnostics().any { "证书或主机名" in it.detail })
+        assertTrue(fetcher.diagnostics().none { "网络连接较慢" in it.detail || "private" in it.displayText })
+    }
+
+    @Test
+    fun `a peer error permits the independent verified route`() = runTest {
+        val fallback = FakeTrustedVideoDnsFallback(
+            selection = mixedSystemAnswer,
+            systemGetResult = { throw javax.net.ssl.SSLPeerUnverifiedException("invalid peer") },
+            trustedGetResult = { "verified" }
+        )
+        val fetcher = AndroidVideoPageFetcher(client = unusableDefaultClient(), trustedDnsFallback = fallback)
+        assertEquals("verified", fetcher.get("https://www.88ystv.net/"))
+        assertEquals(1, fallback.systemGetCalls)
+        assertEquals(1, fallback.trustedGetCalls)
+    }
+
     private fun unusableDefaultClient() = HttpTextClient(
         minimumIntervalMillis = 0,
         connectionFactory = { error("default request must not be selected in this test") }

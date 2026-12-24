@@ -8,6 +8,14 @@ import com.lovelyreader.video.TrustedVideoTargetException
 
 class DramaUiCopyTest {
     @Test
+    fun playerWaitDoesNotPromisePlaybackOrSuggestUnavailableSources() {
+        assertFalse(dramaStatusCopy(DramaStatus.CastTargetUnavailable).contains("手机上观看"))
+        assertFalse(playerWaitMessage(false, false).contains("播放页已打开"))
+        assertFalse(playerWaitMessage(true, false).contains("换个片源"))
+        assertEquals("播放页已打开，等了 15 秒仍未确认起播。可以重新加载或换个片源。", playerWaitMessage(true, true))
+    }
+
+    @Test
     fun downloadStatusChipsUseVisibleSemanticIcons() {
         assertEquals("schedule", downloadStatusIconName(com.lovelyreader.video.VideoDownloadStatus.QUEUED))
         assertEquals("cloud_download", downloadStatusIconName(com.lovelyreader.video.VideoDownloadStatus.DOWNLOADING))
