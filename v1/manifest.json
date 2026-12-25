@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "feedVersion": "2026-12-24.1023-tvmaze-746bae5f0a09f19b",
-  "generatedAt": "2026-12-24T10:23:57Z",
-  "dataAsOf": "2026-12-24T10:23:57Z",
-  "expiresAt": "2026-12-25T10:23:57Z",
-  "staleUntil": "2026-12-31T10:23:57Z",
+  "feedVersion": "2026-12-25.1033-tvmaze-f6c767e2b732bc06",
+  "generatedAt": "2026-12-25T10:33:08Z",
+  "dataAsOf": "2026-12-25T10:33:08Z",
+  "expiresAt": "2026-12-26T10:33:08Z",
+  "staleUntil": "2027-01-01T10:33:08Z",
   "itemPath": "items.ndjson.gz",
-  "itemBytes": 7851,
-  "itemSha256": "d59e61c96943b054ee4f837200a80f037b899ba45622dc3b394c29ba45205607",
+  "itemBytes": 7730,
+  "itemSha256": "471c0a128b002ba734c713434758d65cbd04fa6beeb252681c6a2fd82c0f577c",
   "catalogIndex": {
-    "catalogVersion": "2026-12-24.1023-tvmaze",
-    "generatedAt": "2026-12-24T10:23:57Z",
+    "catalogVersion": "2026-12-25.1033-tvmaze",
+    "generatedAt": "2026-12-25T10:33:08Z",
     "methodologyVersion": "tvmaze-upcoming-rated-30-days-v1",
     "identityMapVersion": "tvmaze-id-v1",
     "sourcePolicy": "tvmaze-only",
-    "itemCount": 246,
+    "itemCount": 243,
     "metadataCoverage": {
-      "year": 246,
-      "genre": 182,
-      "total": 246,
+      "year": 243,
+      "genre": 179,
+      "total": 243,
       "poster": 0
     },
     "capabilities": {
@@ -191,6 +191,7 @@
         1973,
         1972,
         1970,
+        1968,
         1965,
         1964,
         1963,
@@ -212,7 +213,7 @@
       "sourcePolicy": "tvmaze-only"
     },
     "itemAsset": "items.ndjson.gz",
-    "catalogFingerprint": "746bae5f0a09f19b",
+    "catalogFingerprint": "f6c767e2b732bc06",
     "sourceStatuses": [
       {
         "sourceId": "tvmaze",
