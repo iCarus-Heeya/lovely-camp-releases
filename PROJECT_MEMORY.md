@@ -1,5 +1,10 @@
 # Project Memory
 
+## 2026-12-28 — 0.10.6（139）正式发布
+
+- [公开 Latest](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.10.6%2B139) 对应注释标签 `v0.10.6+139` 与源码 `d1bc197f0944618cb756805ce6bf491059f57ba3`。匿名下载、原签名、10 张启动图、4 个 DEX 和更新识别通过。[版本、文件摘要及回归](docs/releases/v0.10.6.md)。138 可升级，139 显示已是最新。
+- [播放回归](docs/video/player-loading-20261227.md)覆盖加载时整页闪黑和全屏缓冲时自动弹出工具。未调网络策略。原生多档 HLS 在合成限速下可以自动切档，单档持续供速不足仍会卡顿。换源按列表顺序，断点按片源保存。模拟器退出全屏后可能仍为横屏。Mate 80、用户网络和电视未实测。
+
 ## 2026-12-25 — 0.10.5（138）正式发布与核验完成
 
 - [公开 Latest](https://github.com/iCarus-Heeya/lovely-camp-releases/releases/tag/v0.10.5%2B138) 使用注释标签 `v0.10.5+138`，对应源码 `296330802598025dc0498b8cf6af05c55ec41bf5`。已从公开地址下载 APK，SHA-256 `e46c56edb029035f44bceeee73309ce9ad8b1e8380cd163cf63299ddc05015df`，原签名和 10 张启动图通过检查。137 识别到升级，138 显示已是最新。[发布与验证记录](docs/releases/v0.10.5.md)。
