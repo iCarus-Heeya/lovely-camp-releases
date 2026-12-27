@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.compose.ui.platform.ComposeView
@@ -32,7 +33,8 @@ class MainActivity : ComponentActivity() {
     private val crashFile by lazy { java.io.File(filesDir, "last-startup-crash.txt") }
     private var splashScreen: androidx.core.splashscreen.SplashScreen? = null
     private var fullscreenView: View? = null
-    private var fullscreenCallback: android.webkit.WebChromeClient.CustomViewCallback? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenOwner: WebChromeClient? = null
     private var webBack: OnBackPressedCallback? = null
     private var originalCutoutMode: Int? = null
     private var previousBehavior: Int? = null
@@ -42,9 +44,16 @@ class MainActivity : ComponentActivity() {
 
     fun enterVideoFullscreen(
         view: View,
-        callback: android.webkit.WebChromeClient.CustomViewCallback? = null
+        callback: WebChromeClient.CustomViewCallback,
+        owner: WebChromeClient
     ) {
-        if (fullscreenView != null) exitVideoFullscreen()
+        // The inline fullscreen button and the provider share one window. A second
+        // request must not tear down the current host or change orientation again.
+        if (isFinishing || isDestroyed || fullscreenView != null || previousOrientation != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        fullscreenOwner = owner
         fullscreenCallback = callback
         val host = object : FrameLayout(this@MainActivity) {
             private val toolbar = ComposeView(context).apply {
@@ -124,9 +133,12 @@ class MainActivity : ComponentActivity() {
         setVideoSystemBars(hidden = false)
     }
 
-    fun exitVideoFullscreen(notifyPage: Boolean = true) {
+    fun exitVideoFullscreen(notifyPage: Boolean = true, owner: WebChromeClient? = null) {
+        // A provider can finish hiding after a retry has installed another WebView.
+        if (owner != null && owner !== fullscreenOwner) return
         val host = fullscreenView as? FrameLayout ?: return
         fullscreenView = null
+        fullscreenOwner = null
         webBack?.remove()
         webBack = null
         (host.parent as? ViewGroup)?.removeView(host)

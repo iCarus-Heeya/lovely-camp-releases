@@ -14,6 +14,14 @@ internal fun sitePlayerContentVisibility(
     else -> SitePlayerContentVisibility.Hidden
 }
 
+/** Loading the entry document may require a visible WebView behind the cover.
+ * Only a usable video can take input or ask the Activity to change windows. */
+internal fun sitePlayerInteractive(
+    visibility: SitePlayerContentVisibility,
+    playerReady: Boolean,
+    probeForTv: Boolean
+): Boolean = !probeForTv && playerReady && visibility == SitePlayerContentVisibility.Visible
+
 /** The entry page finishing is not evidence that its embedded player is ready. */
 internal enum class SitePlayerFeedback { Loading, Slow, Failed, None }
 

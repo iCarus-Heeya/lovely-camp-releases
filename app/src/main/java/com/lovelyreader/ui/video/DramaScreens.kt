@@ -917,8 +917,11 @@ fun DramaPlayerScreen(
     // Retain a single PlayerView, its decoder and its surface when changing modes.
     // A second window has its own insets and can steal the player from the inline view.
     val fullscreen = showNativeFullscreen && (player != null || (usesSitePlayer && siteFrameVisible)) && !castingToTv && !isPosterPreview
-    val canControl = player != null && resumeApplied && !nativePlaybackError && !nativeBufferingTimedOut &&
-        !(nativeBuffering && player.currentPosition < 1500L)
+    val nativeOverlay = nativePlaybackOverlay(
+        resumeApplied, nativeBuffering, if (nativeBuffering) player?.currentPosition ?: 0L else 0L, fullscreen
+    )
+    val canControl = player != null && !nativePlaybackError && !nativeBufferingTimedOut &&
+        nativeOverlay != NativePlaybackOverlay.Standby
     BackHandler(enabled = fullscreen) { showNativeFullscreen = false }
     if (fullscreen) {
         val activity = context.findMainActivity()
@@ -1041,20 +1044,24 @@ fun DramaPlayerScreen(
                     )
                     if (nativePlaybackError || nativeBufferingTimedOut) {
                         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .82f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                        PlayerProblemPanel(
-                            title = if (nativePlaybackError) "播放遇到问题" else "播放器加载较慢",
-                            message = if (nativePlaybackError) "当前片源暂时无法播放，请重试或选择其他片源。" else "等待超过 15 秒，可以重试或选择其他片源。",
-                            onRetry = retryCurrentPlayback,
-                            onSwitchSource = if (hasAlternativeSource) switchPlaybackSource else null
+                            PlayerProblemPanel(
+                                title = if (nativePlaybackError) "播放遇到问题" else "播放器加载较慢",
+                                message = if (nativePlaybackError) "当前片源暂时无法播放，请重试或选择其他片源。" else "等待超过 15 秒，可以重试或选择其他片源。",
+                                onRetry = retryCurrentPlayback,
+                                onSwitchSource = if (hasAlternativeSource) switchPlaybackSource else null
+                            )
+                        }
+                    } else when (nativeOverlay) {
+                        NativePlaybackOverlay.Standby -> PlayerStandby(
+                            playback, "正在缓冲视频…", lastWatchedMs = if (resumeApplied) 0L else initialPositionMs
                         )
+                        NativePlaybackOverlay.Buffering -> Box(
+                            Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)),
+                            contentAlignment = androidx.compose.ui.Alignment.Center
+                        ) {
+                            PlayerLoadingIndicator("正在缓冲…")
                         }
-                    } else if (nativeBuffering) {
-                        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .55f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                        if (!resumeApplied || player.currentPosition < 1500L) {
-                            PlayerStandby(playback, "正在缓冲视频…",
-                                lastWatchedMs = if (resumeApplied) 0L else initialPositionMs)
-                        } else PlayerLoadingIndicator("正在缓冲…")
-                        }
+                        NativePlaybackOverlay.None -> Unit
                     }
                 }
                 else -> PlayerProblemPanel(
@@ -1459,6 +1466,29 @@ private fun DramaPreviewSurface(
     }
 }
 
+private fun Player.transport() = nativeTransport(playWhenReady, playbackState)
+
+@Composable
+private fun FullscreenBufferingHint(modifier: Modifier) {
+    var visible by remember { mutableStateOf(false) }
+    // Brief stalls should not disturb the last picture. Leaving Waiting cancels this job.
+    LaunchedEffect(Unit) {
+        delay(400)
+        visible = true
+    }
+    if (visible) Row(
+        modifier.background(Color.Black.copy(alpha = .62f), RoundedCornerShape(24.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        if (!LocalStill.current) CircularProgressIndicator(
+            modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Gold
+        )
+        Text("正在缓冲…", color = Color.White, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 internal fun NativePlayerSurface(
@@ -1484,10 +1514,23 @@ internal fun NativePlayerSurface(
     var durationMs by remember(player) { mutableStateOf(player.duration.coerceAtLeast(0L)) }
     var seekable by remember(player) { mutableStateOf(player.isCurrentMediaItemSeekable) }
     var isPlaying by remember(player) { mutableStateOf(player.isPlaying) }
+    var transport by remember(player) { mutableStateOf(player.transport()) }
+    val wantsPlayback = transport.wantsPlayback
     var draggedProgress by remember(player, immersive, interactive) { mutableStateOf<Float?>(null) }
     var dragOrigin by remember(player, immersive, interactive) { mutableStateOf<Long?>(null) }
-    var controls by remember(player, immersive, fullscreen, interactive) { mutableStateOf(true) }
+    var controls by remember(player, immersive, fullscreen) { mutableStateOf(true) }
     val checkpoint by rememberUpdatedState(onCheckpoint)
+    fun togglePlayback(): String {
+        return if (player.transport().wantsPlayback) {
+            player.pause()
+            checkpoint()
+            "已暂停"
+        } else {
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+            player.play()
+            "继续播放"
+        }
+    }
     fun seekTo(target: Long) {
         val duration = player.duration
         if (player.isCurrentMediaItemSeekable && duration > 0L) {
@@ -1501,6 +1544,7 @@ internal fun NativePlayerSurface(
             override fun onEvents(player: Player, events: Player.Events) {
                 video = player.videoSize
                 isPlaying = player.isPlaying
+                transport = player.transport()
                 durationMs = player.duration.coerceAtLeast(0L)
                 seekable = player.isCurrentMediaItemSeekable
                 positionMs = player.currentPosition.coerceAtLeast(0L)
@@ -1532,10 +1576,11 @@ internal fun NativePlayerSurface(
     var hint by remember(player) { mutableStateOf<Pair<Long,String>?>(null) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     LaunchedEffect(hint) { if (hint!=null) { delay(870); hint=null } }
-    LaunchedEffect(isPlaying) { if (!isPlaying) controls = true }
+    // A rebuffer must neither reveal hidden controls nor restart the hide timer.
+    LaunchedEffect(wantsPlayback) { if (!wantsPlayback) controls = true }
     val accessibility = androidx.compose.ui.platform.LocalAccessibilityManager.current
-    LaunchedEffect(immersive, fullscreen, controls, isPlaying, draggedProgress != null, quick, manualScale, interactive, accessibility) {
-        if (immersive && interactive && isPlaying && controls && draggedProgress == null && !quick) {
+    LaunchedEffect(immersive, fullscreen, controls, wantsPlayback, draggedProgress != null, quick, manualScale, interactive, accessibility) {
+        if (immersive && interactive && wantsPlayback && controls && draggedProgress == null && !quick) {
             val timeout = if (fullscreen) 4200L else 3500L
             delay(accessibility?.calculateRecommendedTimeoutMillis(timeout, true, true, true) ?: timeout)
             controls = false
@@ -1545,8 +1590,8 @@ internal fun NativePlayerSurface(
         AndroidView(
             factory = { viewContext ->
                 PlayerView(viewContext).apply {
-                    this.player = player
                     useController = false
+                    this.player = player
                     setBackgroundColor(android.graphics.Color.BLACK)
                     layoutParams = android.widget.FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, android.view.Gravity.CENTER
@@ -1625,17 +1670,7 @@ internal fun NativePlayerSurface(
                 onDoubleTap = { at ->
                     val jump = playerJump(at.x/size.width)
                     val caption = when {
-                        jump==0L && player.isPlaying -> {
-                            player.pause()
-                            checkpoint()
-                            isPlaying = false
-                            "已暂停"
-                        }
-                        jump==0L -> {
-                            if (player.playbackState==Player.STATE_ENDED) player.seekTo(0)
-                            player.play()
-                            "继续播放"
-                        }
+                        jump==0L -> togglePlayback()
                         player.isCurrentMediaItemSeekable && player.duration>0L -> {
                             val next = (player.currentPosition+jump).coerceIn(0,player.duration)
                             seekTo(next)
@@ -1657,6 +1692,9 @@ internal fun NativePlayerSurface(
                 formatVideoTime(target) + if (diff == 0L) "" else "    " + (if (diff > 0) "+" else "") + "$diff 秒"
             }
             else -> hint?.second
+        }
+        if (fullscreen && transport == NativeTransport.Waiting && badge == null) {
+            FullscreenBufferingHint(Modifier.align(androidx.compose.ui.Alignment.Center))
         }
         if(badge!=null) Word(badge,14,Gold,Modifier.align(androidx.compose.ui.Alignment.TopCenter)
             .padding(top=if (fullscreen) 66.dp else 12.dp).campScene(when { quick->"quick"; draggedProgress!=null->"scrub"; else->hint?.first ?: 0L })
@@ -1708,22 +1746,13 @@ internal fun NativePlayerSurface(
                     IconButton(enabled = seekable && durationMs > 0, onClick = { seekTo(player.currentPosition - 5_000L) }) {
                         Icon(Icons.Outlined.Replay5, contentDescription = "后退 5 秒", tint = Color.White)
                     }
-                    IconButton(onClick = {
-                        if (player.isPlaying) {
-                            player.pause()
-                            onCheckpoint()
-                        } else {
-                            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
-                            player.play()
-                        }
-                        isPlaying = player.isPlaying
-                    }) {
+                    IconButton(onClick = { togglePlayback() }) {
                         Icon(
-                            if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            if (wantsPlayback) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                            contentDescription = if (wantsPlayback) "暂停" else "播放",
                             tint = com.lovelyreader.ui.NightSky,
                             modifier = Modifier.size(38.dp).background(Gold,androidx.compose.foundation.shape.CircleShape)
-                                .padding(6.dp).campScene(isPlaying, animateInitial=false)
+                                .padding(6.dp).campScene(wantsPlayback, animateInitial=false)
                         )
                     }
                     IconButton(enabled = seekable && durationMs > 0, onClick = { seekTo(player.currentPosition + 5_000L) }) {
@@ -1833,6 +1862,9 @@ private fun SitePlayerWebView(
         var loadTimedOut by remember { mutableStateOf(false) }
         var stopped by remember { mutableStateOf(false) }
         val failed = mainFrameFailed || providerFailed || blocked
+        val visibility = sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed || blocked)
+        // The Chrome client lives for the entire WebView, across loading and retries.
+        val interactive by rememberUpdatedState(sitePlayerInteractive(visibility, playerReady, probeForTv))
         LaunchedEffect(playerReady, failed) {
             if (!playerReady && !failed) {
                 delay(15_000)
@@ -1853,7 +1885,9 @@ private fun SitePlayerWebView(
                 if (!currentSwitch()) stopped = true
             }
         }
-        Box(modifier = modifier) {
+        // A newly attached WebView may clear the whole drawing canvas before
+        // the first page paint. Contain it even while the loading cover is up.
+        Box(modifier = modifier.clipToBounds()) {
             AndroidView(
                 factory = { viewContext ->
                     WebView(viewContext).apply {
@@ -1885,14 +1919,14 @@ private fun SitePlayerWebView(
                             onMediaDiscovered = { currentMedia(it) }
                         )
                         webViewClient = client
-                        if (probeForTv) {
-                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                            isFocusable = false
-                            setOnTouchListener { _, _ -> true }
-                        } else {
-                            webChromeClient = SitePlayerWebChromeClient(viewContext, episodeUrl) {
-                                client.onInsecureFrame(this)
-                            }
+                        if (!probeForTv) {
+                            webChromeClient = SitePlayerWebChromeClient(
+                                viewContext, episodeUrl,
+                                canShowFullscreen = {
+                                    client.active && interactive && isAttachedToWindow && hasWindowFocus()
+                                },
+                                onInsecureFrame = { client.onInsecureFrame(this) }
+                            )
                             observeSiteVideo(episodeUrl) { playing ->
                                 if (client.active) {
                                     playerReady = true
@@ -1914,15 +1948,16 @@ private fun SitePlayerWebView(
                     }
                 },
                 update = { webView ->
-                    val visibility = sitePlayerContentVisibility(entryPageFinished, playerReady, mainFrameFailed, providerFailed || blocked)
-                    val interactive = !probeForTv && playerReady && visibility == SitePlayerContentVisibility.Visible
                     webView.alpha = if (probeForTv || failed) 0f else 1f
+                    webView.isFocusable = interactive
+                    webView.isFocusableInTouchMode = interactive
                     webView.importantForAccessibility = if (interactive) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                         else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     webView.setOnTouchListener { _, _ -> !interactive }
                 },
                 onRelease = { webView ->
                     (webView.webViewClient as? SitePlayerWebViewClient)?.release()
+                    (webView.webChromeClient as? SitePlayerWebChromeClient)?.release()
                     webView.webChromeClient = null
                     webView.webViewClient = WebViewClient()
                     webView.stopLoading()
@@ -2178,14 +2213,19 @@ private class SitePlayerWebViewClient(
 private class SitePlayerWebChromeClient(
     private val context: android.content.Context,
     private val episodeUrl: String,
+    private val canShowFullscreen: () -> Boolean,
     private val onInsecureFrame: () -> Unit
 ) : android.webkit.WebChromeClient() {
     override fun onShowCustomView(
         view: android.view.View,
         callback: android.webkit.WebChromeClient.CustomViewCallback
     ) {
-        context.findMainActivity()?.enterVideoFullscreen(view, callback)
-            ?: callback.onCustomViewHidden()
+        val host = context.findMainActivity()
+        if (host == null || !canShowFullscreen()) {
+            callback.onCustomViewHidden()
+            return
+        }
+        host.enterVideoFullscreen(view, callback, owner = this)
     }
 
     @Suppress("DEPRECATION")
@@ -2196,7 +2236,11 @@ private class SitePlayerWebChromeClient(
     ) = onShowCustomView(view, callback)
 
     override fun onHideCustomView() {
-        context.findMainActivity()?.exitVideoFullscreen(notifyPage = false)
+        context.findMainActivity()?.exitVideoFullscreen(notifyPage = false, owner = this)
+    }
+
+    fun release() {
+        context.findMainActivity()?.exitVideoFullscreen(owner = this)
     }
 
     override fun onConsoleMessage(message: ConsoleMessage): Boolean {
