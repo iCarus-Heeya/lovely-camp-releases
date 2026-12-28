@@ -48,11 +48,32 @@ internal fun videoPageRoute(url: String): String? = runCatching { URI(url.trim()
         path + (uri.rawQuery?.let { "?$it" } ?: "")
     }
 
-internal fun videoEpisodeCheckpointKey(title: VideoTitle, source: VideoSource, episode: VideoEpisode): String {
+// The adapter appends a display index to the real playlist target. Only strip it for a
+// verified tab URL on this title. Generic sources can legitimately end in "-123".
+private val indexedTab = Regex("""(stab[0-9]+)-[0-9]+""")
+
+internal fun VideoSource.playlistTab(): String? {
+    val tab = indexedTab.matchEntire(id.substringAfter("#source-", ""))?.groupValues?.get(1) ?: return null
+    val page = url ?: return null
+    val titlePath = videoPageRoute(titleId) ?: return null
+    return tab.takeIf { page.substringAfter('#', "") == tab && videoPageRoute(page) == titlePath &&
+        videoPageRoute(id) == titlePath }
+}
+
+internal fun VideoSource.matchesSavedTab(savedId: String): Boolean {
+    val tab = playlistTab() ?: return false
+    return videoPageRoute(savedId) == videoPageRoute(titleId) &&
+        indexedTab.matchEntire(savedId.substringAfter("#source-", ""))?.groupValues?.get(1) == tab
+}
+
+internal fun videoEpisodeCheckpointKey(
+    title: VideoTitle, source: VideoSource, episode: VideoEpisode, legacy: Boolean = false
+): String {
+    val tab = if (!legacy && videoPageRoute(episode.url) != null) source.playlistTab() else null
     val parts = listOf(
         videoWatchTitleKey(title),
-        videoSourceKey(source.id),
-        source.label.trim(),
+        tab?.let { "playlist:$it" } ?: videoSourceKey(source.id),
+        if (tab == null) source.label.trim() else "",
         videoPageRoute(episode.url) ?: episode.id,
         episode.label.trim()
     )

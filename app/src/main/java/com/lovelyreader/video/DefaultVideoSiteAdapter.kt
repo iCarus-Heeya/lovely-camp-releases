@@ -5,6 +5,11 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 internal class VideoSearchPageException : IOException("片源搜索页面异常，请重试")
 
@@ -15,14 +20,20 @@ internal class VideoSearchPageException : IOException("片源搜索页面异常�
  * failures are deliberately allowed to propagate so the ViewModel can distinguish
  * an unavailable source from a successful empty result and offer a retry.
  */
-class DefaultVideoSiteAdapter(
+class DefaultVideoSiteAdapter internal constructor(
     private val pageFetcher: VideoPageFetcher,
+    private val parserDispatcher: CoroutineDispatcher,
     private val recordSearchDiagnostic: (String, String) -> Unit = { _, _ -> }
 ) : VideoSiteAdapter {
+    constructor(
+        pageFetcher: VideoPageFetcher,
+        recordSearchDiagnostic: (String, String) -> Unit = { _, _ -> }
+    ) : this(pageFetcher, Dispatchers.Default, recordSearchDiagnostic)
+
     private val searchAttempts = VideoSearchAttemptRunner()
 
-    internal fun hasCatalogueForm(root: URI, html: String): Boolean =
-        searchRequest(root, parse(html)) != null
+    internal suspend fun hasCatalogueForm(root: URI, html: String): Boolean =
+        parsePage { searchRequest(root, parse(html)) != null }
 
     override suspend fun search(root: VideoSiteRoot, query: String): List<VideoTitle> {
         val rootUrl = validRoot(root) ?: return emptyList()
@@ -75,7 +86,7 @@ class DefaultVideoSiteAdapter(
         trimmedQuery: String
     ): SearchRouteResult {
         val rootPage = fetcher.get(rootUrl.toString())
-        val search = searchRequest(rootUrl, parse(rootPage))
+        val search = parsePage { searchRequest(rootUrl, parse(rootPage)) }
         if (search == null) {
             recordSearchDiagnostic(rootUrl.toString(), "首页没有可识别的搜索入口")
             return SearchRouteResult(emptyList(), confirmedEmpty = false)
@@ -96,35 +107,38 @@ class DefaultVideoSiteAdapter(
                 }
             }
 
-            val resultDocument = parse(resultPage, captureVisibleText = true)
-            val titles = resultDocument.anchors.mapNotNull { anchor ->
-                if (!isTitleMarker(anchor.attributes) && !is88ysTitleCard(anchor)) return@mapNotNull null
-                val detailUrl = rootBoundUrl(rootUrl, anchor.href) ?: return@mapNotNull null
-                val name = firstNonBlank(
-                    anchor.attributes["data-video-title"],
-                    anchor.attributes["data-title"],
-                    anchor.attributes["title"],
-                    anchor.text
-                ) ?: return@mapNotNull null
-                val card = searchCardMetadata(resultPage, anchor.href)
-                VideoTitle(
-                    id = detailUrl.toString(),
-                    name = name,
-                    detailUrl = detailUrl.toString(),
-                    posterUrl = publicPosterUrl(
-                        rootUrl,
-                        firstNonBlank(anchor.attributes["data-poster"], anchor.attributes["data-image"], card.poster)
-                    )?.toString(),
-                    summary = firstNonBlank(anchor.attributes["data-summary"], anchor.attributes["data-description"], card.summary),
-                    releaseInfo = card.releaseInfo,
-                    castInfo = card.castInfo,
-                    categoryInfo = card.categoryInfo,
-                    updateInfo = card.updateInfo
-                )
-            }.distinctBy(VideoTitle::detailUrl)
-            recordSearchDiagnostic(rootUrl.toString(), "搜索结果页识别到 ${titles.size} 条剧集")
-            if (titles.isNotEmpty()) return SearchRouteResult(titles, confirmedEmpty = false)
-            if (!hasExplicitEmptySearchResult(resultDocument)) allCandidatesConfirmedEmpty = false
+            val result = parsePage {
+                val resultDocument = parse(resultPage, captureVisibleText = true)
+                val titles = resultDocument.anchors.mapNotNull { anchor ->
+                    if (!isTitleMarker(anchor.attributes) && !is88ysTitleCard(anchor)) return@mapNotNull null
+                    val detailUrl = rootBoundUrl(rootUrl, anchor.href) ?: return@mapNotNull null
+                    val name = firstNonBlank(
+                        anchor.attributes["data-video-title"],
+                        anchor.attributes["data-title"],
+                        anchor.attributes["title"],
+                        anchor.text
+                    ) ?: return@mapNotNull null
+                    val card = searchCardMetadata(resultPage, anchor.href)
+                    VideoTitle(
+                        id = detailUrl.toString(),
+                        name = name,
+                        detailUrl = detailUrl.toString(),
+                        posterUrl = publicPosterUrl(
+                            rootUrl,
+                            firstNonBlank(anchor.attributes["data-poster"], anchor.attributes["data-image"], card.poster)
+                        )?.toString(),
+                        summary = firstNonBlank(anchor.attributes["data-summary"], anchor.attributes["data-description"], card.summary),
+                        releaseInfo = card.releaseInfo,
+                        castInfo = card.castInfo,
+                        categoryInfo = card.categoryInfo,
+                        updateInfo = card.updateInfo
+                    )
+                }.distinctBy(VideoTitle::detailUrl)
+                SearchRouteResult(titles, confirmedEmpty = hasExplicitEmptySearchResult(resultDocument))
+            }
+            recordSearchDiagnostic(rootUrl.toString(), "搜索结果页识别到 ${result.titles.size} 条剧集")
+            if (result.titles.isNotEmpty()) return result
+            if (!result.confirmedEmpty) allCandidatesConfirmedEmpty = false
         }
         return SearchRouteResult(emptyList(), allCandidatesConfirmedEmpty)
     }
@@ -142,103 +156,132 @@ class DefaultVideoSiteAdapter(
         val rootUrl = validRoot(root) ?: return null
         val detailUrl = rootBoundUrl(rootUrl, titleUrl) ?: return null
         val page = fetch(detailUrl)
-        val document = parse(page)
-        val titleTag = document.tags.firstOrNull { tag ->
-            tag.visible && (tag.attributes.containsKey("data-video-title") ||
-                hasClassToken(tag.attributes["class"], "video-title") ||
-                hasClassToken(tag.attributes["class"], "drama-title") || tag.name == "h1")
-        }
-        val titleName = titleTag?.let { tag ->
-            firstNonBlank(tag.attributes["data-video-title"], tag.attributes["data-title"], tag.attributes["title"], tag.text)
-        } ?: headingText(page) ?: return null
+        return parsePage {
+            val document = parse(page)
+            val titleTag = document.tags.firstOrNull { tag ->
+                tag.visible && (tag.attributes.containsKey("data-video-title") ||
+                    hasClassToken(tag.attributes["class"], "video-title") ||
+                    hasClassToken(tag.attributes["class"], "drama-title") || tag.name == "h1")
+            }
+            val titleName = titleTag?.let { tag ->
+                firstNonBlank(tag.attributes["data-video-title"], tag.attributes["data-title"], tag.attributes["title"], tag.text)
+            } ?: headingText(page) ?: return@parsePage null
 
-        val title = VideoTitle(
-            id = detailUrl.toString(),
-            name = titleName,
-            detailUrl = detailUrl.toString(),
-            posterUrl = rootBoundUrl(rootUrl, titleTag?.attributes?.get("data-poster") ?: titleTag?.attributes?.get("data-image"))?.toString(),
-            summary = firstNonBlank(titleTag?.attributes?.get("data-summary"), titleTag?.attributes?.get("data-description"))
-        )
-        val genericSources = document.anchors.mapIndexedNotNull { index, anchor ->
-            if (!isSourceMarker(anchor.attributes)) return@mapIndexedNotNull null
-            val sourceUrl = rootBoundUrl(
-                rootUrl,
-                anchor.attributes["data-source-url"] ?: anchor.href
-            ) ?: return@mapIndexedNotNull null
-            val label = firstNonBlank(
-                anchor.attributes["data-source"],
-                anchor.attributes["data-source-label"],
-                anchor.attributes["title"],
-                anchor.text
-            ) ?: return@mapIndexedNotNull null
-            val sourceKey = firstNonBlank(anchor.attributes["data-source-id"], anchor.attributes["data-id"])
-                ?: index.toString()
-            VideoSource(
-                id = "${title.id}#source-$sourceKey",
-                titleId = title.id,
-                label = label,
-                url = sourceUrl.toString()
+            val title = VideoTitle(
+                id = detailUrl.toString(),
+                name = titleName,
+                detailUrl = detailUrl.toString(),
+                posterUrl = rootBoundUrl(rootUrl, titleTag?.attributes?.get("data-poster") ?: titleTag?.attributes?.get("data-image"))?.toString(),
+                summary = firstNonBlank(titleTag?.attributes?.get("data-summary"), titleTag?.attributes?.get("data-description"))
             )
-        }.distinctBy { source -> source.url }
-        val sources = genericSources.ifEmpty {
-            extract88ysSources(page, detailUrl, title.id)
-        }
+            val genericSources = document.anchors.mapIndexedNotNull { index, anchor ->
+                if (!isSourceMarker(anchor.attributes)) return@mapIndexedNotNull null
+                val sourceUrl = rootBoundUrl(
+                    rootUrl,
+                    anchor.attributes["data-source-url"] ?: anchor.href
+                ) ?: return@mapIndexedNotNull null
+                val label = firstNonBlank(
+                    anchor.attributes["data-source"],
+                    anchor.attributes["data-source-label"],
+                    anchor.attributes["title"],
+                    anchor.text
+                ) ?: return@mapIndexedNotNull null
+                val sourceKey = firstNonBlank(anchor.attributes["data-source-id"], anchor.attributes["data-id"])
+                    ?: index.toString()
+                VideoSource(
+                    id = "${title.id}#source-$sourceKey",
+                    titleId = title.id,
+                    label = label,
+                    url = sourceUrl.toString()
+                )
+            }.distinctBy { source -> source.url }
+            val sources = genericSources.ifEmpty {
+                extract88ysSources(page, detailUrl, title.id)
+            }
 
-        return if (sources.isEmpty()) null else VideoTitleDetail(title, sources)
+            if (sources.isEmpty()) null else VideoTitleDetail(title, sources)
+        }
     }
 
-    override suspend fun loadEpisodes(root: VideoSiteRoot, source: VideoSource): List<VideoEpisode> {
+    override fun forRecovery(): VideoSiteAdapter {
+        val provider = this
+        // Different tabs usually share one detail document. Keep only the most recent successful
+        // document in this single, sequential lookup. Episode pages and media are always fresh.
+        return object : VideoSiteAdapter by provider {
+            private var last: Pair<URI, String>? = null
+
+            override suspend fun loadEpisodes(root: VideoSiteRoot, source: VideoSource) =
+                provider.episodes(root, source) { url ->
+                    last?.takeIf { it.first == url }?.second
+                        ?: provider.fetch(url).also { last = url to it }
+                }
+
+            override suspend fun loadMedia(root: VideoSiteRoot, episode: VideoEpisode) =
+                provider.loadMedia(root, episode)
+        }
+    }
+
+    override suspend fun loadEpisodes(root: VideoSiteRoot, source: VideoSource) =
+        episodes(root, source, ::fetch)
+
+    private suspend fun episodes(
+        root: VideoSiteRoot, source: VideoSource, fetchDocument: suspend (URI) -> String
+    ): List<VideoEpisode> {
         val rootUrl = validRoot(root) ?: return emptyList()
         val sourceUrl = rootBoundUrl(rootUrl, source.url) ?: return emptyList()
-        val page = fetch(withoutFragment(sourceUrl))
+        val page = fetchDocument(withoutFragment(sourceUrl))
         val playlistId = sourceUrl.fragment?.takeIf(String::isNotBlank)
         if (playlistId != null) {
-            return extract88ysEpisodes(page, playlistId, source)
+            return parsePage { extract88ysEpisodes(page, playlistId, source) }
         }
 
-        return parse(page).anchors.mapNotNull { anchor ->
-            if (!isEpisodeMarker(anchor.attributes)) return@mapNotNull null
-            val episodeUrl = rootBoundUrl(rootUrl, anchor.attributes["data-episode-url"] ?: anchor.href)
-                ?: return@mapNotNull null
-            val label = firstNonBlank(
-                anchor.attributes["data-episode"],
-                anchor.attributes["data-episode-label"],
-                anchor.attributes["title"],
-                anchor.text
-            ) ?: return@mapNotNull null
-            VideoEpisode(
-                id = "${source.id}#episode-${firstNonBlank(anchor.attributes["data-episode-id"], anchor.attributes["data-id"]) ?: episodeUrl}",
-                sourceId = source.id,
-                label = label,
-                url = episodeUrl.toString(),
-                position = 0,
-                titleId = source.titleId
-            )
-        }.distinctBy(VideoEpisode::url).mapIndexed { index, episode -> episode.copy(position = index) }.toList()
+        return parsePage {
+            parse(page).anchors.mapNotNull { anchor ->
+                if (!isEpisodeMarker(anchor.attributes)) return@mapNotNull null
+                val episodeUrl = rootBoundUrl(rootUrl, anchor.attributes["data-episode-url"] ?: anchor.href)
+                    ?: return@mapNotNull null
+                val label = firstNonBlank(
+                    anchor.attributes["data-episode"],
+                    anchor.attributes["data-episode-label"],
+                    anchor.attributes["title"],
+                    anchor.text
+                ) ?: return@mapNotNull null
+                VideoEpisode(
+                    id = "${source.id}#episode-${firstNonBlank(anchor.attributes["data-episode-id"], anchor.attributes["data-id"]) ?: episodeUrl}",
+                    sourceId = source.id,
+                    label = label,
+                    url = episodeUrl.toString(),
+                    position = 0,
+                    titleId = source.titleId
+                )
+            }.distinctBy(VideoEpisode::url).mapIndexed { index, episode -> episode.copy(position = index) }.toList()
+        }
     }
 
     override suspend fun loadMedia(root: VideoSiteRoot, episode: VideoEpisode): VideoMediaLink? {
         val rootUrl = validRoot(root) ?: return null
         val episodeUrl = rootBoundUrl(rootUrl, episode.url) ?: return null
         val page = fetch(episodeUrl)
-        val document = parse(page)
-        val media = document.tags.firstNotNullOfOrNull(::mediaUrl) ?: publicConfiguredMediaUrl(page)
-        if (media != null) {
-            return VideoMediaLink(
-                playbackUrl = media.toString(),
-                directMp4Url = media.toString().takeIf(::isDirectMp4)
-            )
+        return parsePage {
+            val document = parse(page)
+            val media = document.tags.firstNotNullOfOrNull(::mediaUrl) ?: publicConfiguredMediaUrl(page)
+            if (media != null) {
+                return@parsePage VideoMediaLink(
+                    playbackUrl = media.toString(),
+                    directMp4Url = media.toString().takeIf(::isDirectMp4)
+                )
+            }
+            // The ordinary episode page is the provider's public player entry point.
+            // Keep the opaque player value untouched; the app delegates playback to
+            // that player rather than decoding or extracting it.
+            if (containsSitePlayerDeclaration(page) || document.tags.any(::isPlayerContainer)) {
+                return@parsePage VideoMediaLink(
+                    playbackUrl = episodeUrl.toString(),
+                    playbackMode = VideoPlaybackMode.SITE_PLAYER
+                )
+            }
+            null
         }
-        // The ordinary episode page is the provider's public player entry point.
-        // Keep the opaque player value untouched; the app delegates playback to
-        // that player rather than decoding or extracting it.
-        if (containsSitePlayerDeclaration(page) || document.tags.any(::isPlayerContainer)) {
-            return VideoMediaLink(
-                playbackUrl = episodeUrl.toString(),
-                playbackMode = VideoPlaybackMode.SITE_PLAYER
-            )
-        }
-        return null
     }
 
     override fun isDirectMp4(url: String): Boolean {
@@ -521,6 +564,14 @@ class DefaultVideoSiteAdapter(
     }
 
     private fun withoutFragment(uri: URI): URI = URI(uri.scheme, uri.authority, uri.path, uri.query, null)
+
+    /** HTML parsing and extraction are CPU work; keep them off the caller's UI dispatcher. */
+    private suspend fun <T> parsePage(block: () -> T): T = withContext(parserDispatcher) {
+        currentCoroutineContext().ensureActive()
+        val result = block()
+        currentCoroutineContext().ensureActive()
+        result
+    }
 
     private fun parse(html: String, captureVisibleText: Boolean = false): ParsedDocument {
         val tags = mutableListOf<HtmlTag>()

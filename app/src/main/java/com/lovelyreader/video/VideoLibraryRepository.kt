@@ -23,6 +23,9 @@ class VideoLibraryRepository(
     private val watchlistItems = linkedMapOf<String, VideoWatchItem>()
     private val checkpoints = linkedMapOf<String, VideoEpisodeCheckpoint>()
     private val selectedSources = linkedMapOf<String, String>()
+    // Opening a title selects today's tab before its episodes are ready. Keep previously
+    // saved IDs available for the first legacy checkpoint read, even without recent history.
+    private var restoredSourceIds = emptyMap<String, List<String>>()
     private val sourceScores = linkedMapOf<String, Int>()
     private val downloads = linkedMapOf<String, VideoDownloadTask>()
 
@@ -107,13 +110,48 @@ class VideoLibraryRepository(
         persist()
     }
 
-    fun episodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode): Long =
-        checkpoints[videoEpisodeCheckpointKey(title, source, episode)]?.positionMs ?: 0L
+    fun episodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode): Long {
+        checkpoints[videoEpisodeCheckpointKey(title, source, episode)]?.let { return it.positionMs }
+        if (source.playlistTab() == null || episode.sourceId != source.id) return 0L
+        // Old backups used the display label and order. Existing exact checkpoints, including
+        // zero on completion, take priority over the history fallback for reordered tabs.
+        checkpoints[videoEpisodeCheckpointKey(title, source, episode, legacy = true)]?.let { return it.positionMs }
+        val path = videoPageRoute(episode.url) ?: return 0L
+        val previous = savedTabCheckpoint(title, source, episode)
+        val saved = recentViewingItems.singleOrNull { item ->
+            videoTitleKey(item.titleId, item.titleName, item.titleDetailUrl) == videoWatchTitleKey(title) &&
+                source.matchesSavedTab(item.sourceId) && item.episodeLabel?.trim() == episode.label.trim() &&
+                item.episodeId.startsWith(item.sourceId + "#episode-") &&
+                videoPageRoute(item.episodeId.substringAfter("#episode-")) == path
+        }
+        if (previous != null && (saved == null || previous.updatedAtMillis >= saved.viewedAtMillis)) return previous.positionMs
+        return saved?.positionMillis?.coerceIn(0L, MAX_VIDEO_POSITION_MS) ?: 0L
+    }
+
+    /** Use only recorded identities, never infer a previous slot from the current display order. */
+    private fun savedTabCheckpoint(
+        title: VideoTitle, source: VideoSource, episode: VideoEpisode
+    ): VideoEpisodeCheckpoint? {
+        val tracked = watchlistItems[videoWatchTitleKey(title)]?.trackedSourceId
+        val previous = buildSet {
+            if (tracked != null && tracked.startsWith("stab") && ':' in tracked) {
+                val id = title.id + "#source-" + tracked.substringBefore(':')
+                if (source.matchesSavedTab(id)) add(source.copy(id = id, label = tracked.substringAfter(':')))
+            }
+            val selected = videoPageRoute(source.titleId)?.let { restoredSourceIds[it] }.orEmpty()
+                .distinct().singleOrNull { source.matchesSavedTab(it) }
+            if (selected != null && selected != source.id) add(source.copy(id = selected))
+        }
+        return previous.mapNotNull { saved ->
+            checkpoints[videoEpisodeCheckpointKey(title, saved, episode, legacy = true)]
+        }.maxByOrNull { it.updatedAtMillis }
+    }
 
     fun recordEpisodePosition(title: VideoTitle, source: VideoSource, episode: VideoEpisode, positionMs: Long, now: Long) {
         val key = videoEpisodeCheckpointKey(title, source, episode)
         val position = positionMs.coerceIn(0L, MAX_VIDEO_POSITION_MS)
-        if ((checkpoints[key]?.positionMs ?: 0L) == position) return
+        if (checkpoints[key]?.positionMs == position) return
+        if (position == 0L && key !in checkpoints && episodePosition(title, source, episode) == 0L) return
         checkpoints[key] = VideoEpisodeCheckpoint(key, position, now)
         pruneCheckpoints()
         fun updateIfCurrent(item: VideoRecentViewing): VideoRecentViewing =
@@ -283,6 +321,10 @@ class VideoLibraryRepository(
         selectedSources.putAll(snapshot.selectedSources.filter { (titleId, sourceId) ->
             titleId.isNotBlank() && sourceId.isNotBlank()
         })
+        restoredSourceIds = selectedSources.mapNotNull { (titleId, id) ->
+            val path = videoPageRoute(titleId) ?: return@mapNotNull null
+            if (videoPageRoute(id) == path && "#source-stab" in id) path to id else null
+        }.groupBy({ it.first }, { it.second })
         snapshot.downloads.forEach { task ->
             if (task.directUrlHash.isNotBlank() && task.id.isNotBlank()) {
                 downloads.putIfAbsent(task.directUrlHash, task)

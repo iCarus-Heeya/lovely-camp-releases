@@ -75,6 +75,7 @@ class AndroidVideoPageFetcher(
         // more than a minute while poster work is also starting.
         connectTimeoutMillis = 8_000,
         readTimeoutMillis = 20_000,
+        closeConnectionOnCancellation = true,
         responseInspector = ::inspectVideoHttpResponse
     ),
     private val requestDiagnostics: VideoRequestDiagnostics = VideoRequestDiagnostics(),

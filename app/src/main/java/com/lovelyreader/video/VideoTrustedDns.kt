@@ -289,7 +289,7 @@ internal class TrustedVideoDnsResolver(
 internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDnsFallback {
     private val appContext = context.applicationContext
     private val addressCache = TrustedDnsAddressCache()
-    private val dnsResolver = newDnsResolver(TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS, false)
+    private val dnsResolver = newDnsResolver(TRUSTED_DNS_CONNECT_TIMEOUT_MILLIS, true)
     private val searchDnsResolver = newDnsResolver(SEARCH_CONNECT_TIMEOUT_MILLIS, true)
 
     private fun newDnsResolver(timeoutMillis: Int, closeOnCancellation: Boolean) = TrustedVideoDnsResolver(
@@ -377,7 +377,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
             addresses = if (interactive) addresses.take(SEARCH_MAX_ADDRESSES) else addresses,
             connectTimeoutMillis = if (interactive) SEARCH_CONNECT_TIMEOUT_MILLIS else TRUSTED_TARGET_CONNECT_TIMEOUT_MILLIS,
             readTimeoutMillis = if (interactive) SEARCH_READ_TIMEOUT_MILLIS else TRUSTED_TARGET_READ_TIMEOUT_MILLIS,
-            closeOnCancellation = interactive,
+            closeOnCancellation = true,
             action = action
         )
     }
@@ -396,7 +396,7 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
             addresses = if (interactive) usableAddresses.take(SEARCH_MAX_ADDRESSES) else usableAddresses,
             connectTimeoutMillis = if (interactive) SEARCH_CONNECT_TIMEOUT_MILLIS else SYSTEM_TARGET_CONNECT_TIMEOUT_MILLIS,
             readTimeoutMillis = if (interactive) SEARCH_READ_TIMEOUT_MILLIS else SYSTEM_TARGET_READ_TIMEOUT_MILLIS,
-            closeOnCancellation = interactive,
+            closeOnCancellation = true,
             action = action
         )
     }

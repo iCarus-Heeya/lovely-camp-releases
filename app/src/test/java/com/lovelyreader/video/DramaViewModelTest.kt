@@ -5,6 +5,7 @@ import com.lovelyreader.ui.video.DramaLibrary
 import com.lovelyreader.ui.video.DramaRequestError
 import com.lovelyreader.ui.video.DramaRootResolver
 import com.lovelyreader.ui.video.DramaViewModel
+import com.lovelyreader.ui.video.PlaybackPoint
 import com.lovelyreader.ui.video.VideoLibraryDramaStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -19,7 +20,250 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class DramaViewModelTest {
+    @Test fun resumeFollowsReorderedTabOnlyWhenEpisodePathIsUniqueAndUnchanged() = runTest {
+        val title = VideoTitle("https://new.example/t/1","剧","https://new.example/t/1")
+        val one = VideoSource(title.id+"#source-stab8-2",title.id,"新名称",title.id+"#stab8")
+        val other = one.copy(id=title.id+"#source-stab9-0",url=title.id+"#stab9")
+        val episode = VideoEpisode(one.id+"#episode-https://new.example/p/2",one.id,"第2集","https://new.example/p/2",0,title.id)
+        val savedId = "https://old.example/t/1#source-stab8-0"
+        val saved = VideoRecentViewing("https://old.example/t/1","剧",savedId,
+            savedId+"#episode-https://old.example/p/2", 19_311L,1L,"https://old.example/t/1","第2集")
+        val repository = VideoLibraryRepository(object:VideoLibraryPersistence {
+            override fun load() = VideoLibrarySnapshot(recentViewing = saved,recentViewingHistory = listOf(saved))
+            override suspend fun save(snapshot: VideoLibrarySnapshot) = Unit
+        },this)
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://new.example",1L),VideoRootResolutionStatus.RESOLVED,"ok")),
+            FakeAdapter(VideoTitleDetail(title,listOf(other,one)), mapOf(one.id to listOf(episode)),
+                mapOf(episode.id to VideoMediaLink("https://media.example/e.m3u8"))),
+            VideoLibraryDramaStore(repository), null, this
+        )
+        advanceUntilIdle()
+        vm.resumeRecentViewing()
+        advanceUntilIdle()
+        assertEquals(one,vm.selectedSource.value)
+        assertEquals(19_311L,vm.playback.value.initialPositionMs)
+        vm.closePlayback()
+        vm.resumeViewing(saved.copy(episodeId=savedId+"#episode-https://old.example/p/99"))
+        advanceUntilIdle()
+        assertEquals(null,vm.playback.value.media)
+    }
+
+    @Test fun slowLookupCannotBlockTheNextRouteOrOverwriteItsCheckpoint() = runTest {
+        val title = VideoTitle("series", "示例", "https://video.example/title")
+        val sources = listOf("a", "b", "c").map { VideoSource(it, title.id, it) }
+        val episodes = sources.map { VideoEpisode("ep-"+it.id,it.id,"第1集","https://video.example/"+it.id,0,title.id) }
+        val media = episodes.associate { it.id to VideoMediaLink("https://media.example/"+it.id+".m3u8") }
+        val base = FakeAdapter(VideoTitleDetail(title,sources), episodes.groupBy { it.sourceId }, media)
+        val adapter = object : VideoSiteAdapter by base {
+            override fun forRecovery() = this
+            override suspend fun loadMedia(root: VideoSiteRoot, episode: VideoEpisode): VideoMediaLink? {
+                if (episode.sourceId == "b") kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    delay(6_800)
+                }
+                return base.loadMedia(root, episode)
+            }
+        }
+        val repo = VideoLibraryRepository(object : VideoLibraryPersistence {
+            override fun load(): VideoLibrarySnapshot? = null
+            override suspend fun save(snapshot: VideoLibrarySnapshot) = Unit
+        }, this)
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example",1L),VideoRootResolutionStatus.RESOLVED,"ok")),
+            adapter, VideoLibraryDramaStore(repo), null, this
+        )
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        vm.openEpisode(episodes.first())
+        advanceUntilIdle()
+        val initial = vm.playback.value
+        vm.confirmPlayback(initial.playbackToken)
+        val startedAt = testScheduler.currentTime
+        val route = checkNotNull(vm.findRecovery(initial.playbackToken, initial.media!!.playbackUrl))
+        assertEquals(1_200L, testScheduler.currentTime - startedAt)
+        assertEquals("c", route.source.id)
+        val point = PlaybackPoint(10_237L, 90_000L, true)
+        val next = checkNotNull(vm.commitRecovery(route,point,point))
+        vm.recordPlaybackPosition(next,15_301L)
+        advanceUntilIdle()
+        assertEquals(next, vm.playback.value.playbackToken)
+        assertEquals("c", repo.recentViewing()?.sourceId)
+        assertEquals(15_301L, repo.recentViewing()?.positionMillis)
+        assertEquals(0L, repo.episodePosition(title,sources[1],episodes[1]))
+    }
+
+    @Test fun slowerMetadataRemainsAvailableIfTheFirstVideoFailsButCannotOutliveTheSearch() = runTest {
+        val title = VideoTitle("series", "示例", "https://video.example/title")
+        val sources = listOf("a", "b", "c").map { VideoSource(it, title.id, it) }
+        val episodes = sources.map { VideoEpisode("ep-"+it.id,it.id,"第1集","https://video.example/"+it.id,0,title.id) }
+        val media = episodes.associate { it.id to VideoMediaLink("https://media.example/"+it.id+".m3u8") }
+        val base = FakeAdapter(VideoTitleDetail(title,sources), episodes.groupBy { it.sourceId }, media)
+        val requests = mutableListOf<String>()
+        var busy = 0
+        var peak = 0
+        val provider = object : VideoSiteAdapter by base {
+            override fun forRecovery() = object : VideoSiteAdapter by base {
+                private var loading = false
+                override suspend fun loadMedia(root: VideoSiteRoot, episode: VideoEpisode): VideoMediaLink? {
+                    check(!loading)
+                    loading = true
+                    requests += episode.sourceId
+                    busy++
+                    peak = maxOf(peak, busy)
+                    try {
+                        if (episode.sourceId == "b") delay(2_800)
+                        return base.loadMedia(root, episode)
+                    } finally {
+                        busy--
+                        loading = false
+                    }
+                }
+            }
+        }
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example",1L),VideoRootResolutionStatus.RESOLVED,"ok")),
+            provider, FakeLibrary(), null, this
+        )
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        vm.openEpisode(episodes.first())
+        advanceUntilIdle()
+        val initial = vm.playback.value
+        vm.confirmPlayback(initial.playbackToken)
+        suspend fun find(search: DramaViewModel.RecoverySearch) =
+            vm.findRecovery(initial.playbackToken, initial.media!!.playbackUrl, search)?.source?.id
+        val first = checkNotNull(vm.newRecoverySearch())
+        val start = testScheduler.currentTime
+        assertEquals("c", find(first))
+        assertEquals(1_200L, testScheduler.currentTime - start)
+        assertEquals("b", find(first))
+        assertEquals(2_800L, testScheduler.currentTime - start)
+        assertEquals(null, find(first))
+        assertEquals(listOf("b","c"), requests)
+        assertEquals(2, peak)
+        val next = checkNotNull(vm.newRecoverySearch())
+        assertEquals("c", find(next))
+        assertEquals(1, busy)
+        next.cancel()
+        runCurrent()
+        assertEquals(0, busy)
+        assertEquals(initial, vm.playback.value)
+    }
+
+    @Test fun distinctSourceNamesCannotRepeatTheSameMediaInOneRecovery() = runTest {
+        val title = VideoTitle("series","示例","https://video.example/title")
+        val sources = listOf("a","b","c","d").map { VideoSource(it,title.id,it) }
+        val episodes = sources.map { VideoEpisode("ep-"+it.id,it.id,"第2集","https://video.example/"+it.id,0,title.id) }
+        val media = episodes.associate { ep ->
+            val id = if (ep.sourceId == "c") "b" else ep.sourceId
+            ep.id to VideoMediaLink("https://media.example/"+id+".m3u8")
+        }
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example",1L),VideoRootResolutionStatus.RESOLVED,"ok")),
+            FakeAdapter(VideoTitleDetail(title,sources),episodes.groupBy { it.sourceId },media),FakeLibrary(),null,this
+        )
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        vm.openEpisode(episodes[0])
+        advanceUntilIdle()
+        val initial = vm.playback.value
+        vm.confirmPlayback(initial.playbackToken)
+        val search = checkNotNull(vm.newRecoverySearch())
+        suspend fun find() = vm.findRecovery(initial.playbackToken, initial.media!!.playbackUrl, search)
+        assertEquals("b", find()?.source?.id)
+        assertEquals("d", find()?.source?.id)
+        assertEquals(null, find())
+        assertEquals(initial,vm.playback.value)
+    }
+
+    @Test fun verifiedReplacementUsesLivePositionAndRejectsLateOwnersAndDifferentCuts() = runTest {
+        val title = VideoTitle("series","示例","https://video.example/title")
+        val sources = listOf("a","b","c").map { VideoSource(it,title.id,it) }
+        val episodes = sources.map { VideoEpisode("ep-"+it.id,it.id,"第6集","https://video.example/"+it.id,0,title.id) }
+        val media = episodes.associate { it.id to VideoMediaLink("https://media.example/"+it.id+".m3u8") }
+        val library = VideoLibraryRepository(object : VideoLibraryPersistence {
+            override fun load(): VideoLibrarySnapshot? = null
+            override suspend fun save(snapshot: VideoLibrarySnapshot) = Unit
+        }, this)
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example",1L),VideoRootResolutionStatus.RESOLVED,"ok")),
+            FakeAdapter(VideoTitleDetail(title,sources),episodes.groupBy { it.sourceId },media),
+            VideoLibraryDramaStore(library),null,this
+        )
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        vm.openEpisode(episodes[0])
+        advanceUntilIdle()
+        val initial = vm.playback.value
+        val token = initial.playbackToken
+        assertEquals(null, library.recentViewing())
+        vm.confirmPlayback(token)
+        vm.recordPlaybackPosition(token, 5_000)
+        library.recordEpisodePosition(title,sources[2],episodes[2],75_000,1L)
+        vm.routeHistory.record(sources[2],2)
+        val route = checkNotNull(vm.findRecovery(token, initial.media!!.playbackUrl))
+        assertEquals(sources[2],route.source)
+        val live = PlaybackPoint(42_237,120_000,true)
+        assertEquals(null,vm.commitRecovery(route,live,live.copy(position=75_000)))
+        assertEquals(null,vm.commitRecovery(route,live,live.copy(duration=118_000)))
+        assertEquals(initial,vm.playback.value)
+        assertEquals(sources[0],vm.selectedSource.value)
+        assertEquals(75_000L,library.episodePosition(title,sources[2],episodes[2]))
+        val next = checkNotNull(vm.commitRecovery(route,live,live))
+        assertTrue(token != next)
+        assertEquals(initial.sessionToken,vm.playback.value.sessionToken)
+        assertEquals(live.position,vm.playback.value.initialPositionMs)
+        assertEquals(live.position,library.recentViewing()?.positionMillis)
+        assertEquals("c",library.recentViewing()?.sourceId)
+        assertEquals(episodes[2],vm.playback.value.episode)
+        assertEquals(listOf(episodes[2]),vm.sourceEpisodes.value)
+        vm.recordPlaybackPosition(token,0L)
+        assertEquals(live.position,library.episodePosition(title,sources[0],episodes[0]))
+        assertEquals(null,vm.commitRecovery(route,live,live))
+        val back = checkNotNull(vm.findRecovery(next, route.media.playbackUrl))
+        assertEquals(sources[1],back.source)
+        vm.recordPlaybackPosition(next,48_500L)
+        vm.closePlayback()
+        assertEquals(null,vm.commitRecovery(back,live,live))
+        vm.resumeRecentViewing()
+        advanceUntilIdle()
+        assertEquals(48_500L,vm.playback.value.initialPositionMs)
+        assertEquals(sources[2],vm.selectedSource.value)
+    }
+
+    @Test fun fallbackSkipsUnseekableWebAndMissingEpisodesAndStopsAfterUserChangesSource() = runTest {
+        val title = VideoTitle("series","示例","https://video.example/title")
+        val sources = listOf("a","b","c","d").map { VideoSource(it,title.id,it) }
+        val episodes = sources.map { VideoEpisode("ep-"+it.id,it.id,if (it.id=="b") "第2集" else "第1集","https://video.example/"+it.id,0,title.id) }
+        val media = episodes.associate { it.id to VideoMediaLink("https://media.example/"+it.id+".mp4",
+            playbackMode=if (it.sourceId=="c") VideoPlaybackMode.SITE_PLAYER else VideoPlaybackMode.DIRECT_MEDIA) }
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example",1L),VideoRootResolutionStatus.RESOLVED,"ok")),
+            FakeAdapter(VideoTitleDetail(title,sources),episodes.groupBy { it.sourceId },media),FakeLibrary(),null,this
+        )
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        vm.openEpisode(episodes[0])
+        advanceUntilIdle()
+        val initial = vm.playback.value
+        vm.confirmPlayback(initial.playbackToken)
+        val route = checkNotNull(vm.findRecovery(initial.playbackToken, initial.media!!.playbackUrl))
+        assertEquals(sources[3],route.source)
+        assertEquals(initial,vm.playback.value)
+        assertTrue(vm.selectPlaybackSource(sources[2]))
+        val point = PlaybackPoint(9_876,90_000,true)
+        assertEquals(null,vm.commitRecovery(route,point,point))
+        advanceUntilIdle()
+        assertEquals(sources[2],vm.selectedSource.value)
+    }
+
     @Test fun batchSkipsEncryptedAndEmbeddedEpisodesAndRetriesOnlyTheFailedEpisode() = runTest {
         val root = VideoSiteRoot("https://video.example",1L)
         val page = "https://video.example/title/1"
@@ -89,9 +333,14 @@ class DramaViewModelTest {
         viewModel.openEpisode(episode)
         advanceUntilIdle()
         val firstToken = viewModel.playback.value.playbackToken
+        viewModel.confirmPlayback(firstToken)
         viewModel.recordPlaybackPosition(firstToken, 23_000L)
         viewModel.closePlayback()
+        viewModel.recordPlaybackPosition(firstToken, 0L)
+        viewModel.confirmPlayback(firstToken)
+        assertEquals(23_000L, repository.episodePosition(title, source, episode))
         viewModel.resumeRecentViewing()
+        viewModel.recordPlaybackPosition(firstToken, 9_999L)
         advanceUntilIdle()
 
         assertEquals(23_000L, viewModel.playback.value.initialPositionMs)
@@ -257,7 +506,7 @@ class DramaViewModelTest {
         }
         val viewModel = DramaViewModel(
             rootResolver = FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok")),
-            siteAdapter = DefaultVideoSiteAdapter(router),
+            siteAdapter = DefaultVideoSiteAdapter(router, kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)),
             library = FakeLibrary(),
             downloadEnqueuer = FakeDownloadEnqueuer(),
             coroutineScope = this
@@ -706,7 +955,15 @@ class DramaViewModelTest {
         assertEquals(episode, viewModel.playback.value.episode)
         assertEquals(title.name, viewModel.playback.value.titleName)
         assertTrue(viewModel.playback.value.message.isEmpty())
+        val token = viewModel.playback.value.playbackToken
+        assertEquals(null, library.recentEpisodeId)
+        viewModel.openEpisode(episode)
+        advanceUntilIdle()
+        viewModel.confirmPlayback(token)
+        assertEquals(null, library.recentEpisodeId)
+        viewModel.confirmPlayback(viewModel.playback.value.playbackToken)
         assertEquals(episode.id, library.recentEpisodeId)
+        assertEquals(1, library.viewingCalls)
     }
 
     @Test

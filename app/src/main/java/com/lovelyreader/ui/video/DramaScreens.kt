@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.view.ViewGroup
+import android.view.LayoutInflater
 import android.view.View
 import android.util.Log
 import com.lovelyreader.video.PlayerScriptRecovery
@@ -116,6 +116,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
@@ -140,7 +141,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
-import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -171,7 +171,10 @@ import androidx.compose.material.icons.outlined.SkipPrevious
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import com.lovelyreader.ui.Choice
 import com.lovelyreader.ui.theme.appColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import com.lovelyreader.ui.video.ranking.RankingScreen
 import com.lovelyreader.ui.video.ranking.RankingSearchIntent
@@ -382,7 +385,8 @@ internal fun DramaScreen(
             onBack = ::leavePlayer,
             modifier = target,
             onPlaybackPositionChanged = viewModel::recordPlaybackPosition,
-            onPlaybackStarted = viewModel::confirmPlayback
+            onPlaybackStarted = viewModel::confirmPlayback,
+            recoveryOwner = viewModel
         )
     }
     if (showDiagnostics) {
@@ -590,7 +594,8 @@ fun DramaPlayerScreen(
     playbackToken: Int = playback.playbackToken,
     /** Persists local Media3 checkpoints; site players and cast do not call it. */
     onPlaybackPositionChanged: (Int, Long) -> Unit = { _, _ -> },
-    onPlaybackStarted: (Int) -> Unit = {}
+    onPlaybackStarted: (Int) -> Unit = {},
+    recoveryOwner: DramaViewModel? = null
 ) {
     val context = LocalContext.current
     val marks = remember(episodes) { episodeMarks(episodes) }
@@ -607,12 +612,6 @@ fun DramaPlayerScreen(
     val castTarget = remember(castableMedia) { castMediaTarget(castableMedia) }
     val playerLayout = com.lovelyreader.ui.highFidelityPlayerLayout()
     val isPosterPreview = previewPosterUrl != null
-    val mediaHeight = if (isPosterPreview) {
-        playerLayout.previewMediaHeightDp.dp
-    } else {
-        (LocalConfiguration.current.screenWidthDp * 9 / 16).coerceIn(220, 380).dp
-    }
-
     // The concept player is a true dark surface, including the system status
     // bar. Restore the paper chrome when leaving the player so other pages do
     // not inherit white-on-black system icons.
@@ -649,6 +648,7 @@ fun DramaPlayerScreen(
     val tvPreferences = remember(context) { context.getSharedPreferences("drama_tv_playback", Context.MODE_PRIVATE) }
     var autoPlayOnTv by remember { mutableStateOf(tvPreferences.getBoolean("autoplay", false)) }
     val localPreferences = remember(context) { context.getSharedPreferences("drama_local_playback", Context.MODE_PRIVATE) }
+    var autoRecover by remember { mutableStateOf(localPreferences.getBoolean("recover_at_position", true)) }
     var autoPlayOnPhone by remember { mutableStateOf(localPreferences.getBoolean("autoplay", false)) }
     var localPlaybackMessage by remember(playback.episode?.id, playbackUrl) { mutableStateOf("") }
     var showPlaybackHelp by remember { mutableStateOf(false) }
@@ -705,20 +705,49 @@ fun DramaPlayerScreen(
     val cinemaScroll = rememberScrollState()
     BackHandler(enabled=lightsOut) { lightsOut=false }
     LaunchedEffect(lightsOut) { if(lightsOut) cinemaScroll.scrollTo(0) }
-    var showNativeFullscreen by remember(effectivePlaybackUrl, playbackToken) { mutableStateOf(false) }
+    var showNativeFullscreen by remember(playback.sessionToken) { mutableStateOf(false) }
     var siteFrameVisible by remember(playbackToken, playbackUrl, castingToTv) { mutableStateOf(false) }
-    val player = remember(effectivePlaybackUrl, usesSitePlayer, playback.episode?.id, playbackToken) {
-        effectivePlaybackUrl?.takeUnless { usesSitePlayer }?.let { url ->
-            ExoPlayer.Builder(context).build().apply {
-                setMediaItem(MediaItem.fromUri(url))
+    val handoff = remember(playback.sessionToken) { StreamHandoff() }
+    DisposableEffect(handoff) { onDispose { handoff.release() } }
+    val nativeUrl = effectivePlaybackUrl?.takeUnless { usesSitePlayer }
+    val slot = remember(handoff, nativeUrl, playback.episode?.id, playbackToken) {
+        mutableStateOf(nativeUrl?.let { handoff.take(playbackToken) })
+    }
+    var initFailed by remember(slot) { mutableStateOf(false) }
+    // Own the slot before launching the builder. A late result must be released even if
+    // navigation happens before the next composition attaches the player's listeners.
+    DisposableEffect(slot) { onDispose { slot.value?.release() } }
+    LaunchedEffect(slot) {
+        if (nativeUrl != null && slot.value == null) {
+            try {
+                slot.value = NativeStream.create(context, nativeUrl)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: RuntimeException) {
+                initFailed = true
             }
         }
     }
-    var chosenSpeed by remember(player) { mutableStateOf(player?.playbackParameters?.speed ?: 1f) }
+    val stream = slot.value
+    val player = stream?.player
+    val preparedAtPosition = remember(player) { player?.playbackState == Player.STATE_READY }
+    val allowRecovery = autoRecover && hasAlternativeSource && !isPosterPreview
+    val monitor = rememberStreamMonitor(
+        stream, playbackToken, handoff, effectivePlaybackUrl, recoveryOwner, castingToTv, allowRecovery, showPlaybackHelp
+    )
+    LaunchedEffect(preparedAtPosition, playbackToken) {
+        if (preparedAtPosition) {
+            localPlaybackMessage = "已换至 " + selectedSource?.label.orEmpty() + "，从 " + formatVideoTime(initialPositionMs) + " 继续"
+            delay(3_000)
+            localPlaybackMessage = ""
+        }
+    }
+    // Keep the explicit speed for this screen, not a temporary long-press boost.
+    var chosenSpeed by remember { mutableStateOf(player?.playbackParameters?.speed ?: 1f) }
     val latestPlayer by rememberUpdatedState(player)
     val latestInitialPositionMs by rememberUpdatedState(initialPositionMs)
     val latestCastingToTv by rememberUpdatedState(castingToTv)
-    var resumeApplied by remember(player, playbackToken) { mutableStateOf(false) }
+    var resumeApplied by remember(player, playbackToken) { mutableStateOf(preparedAtPosition) }
     savePlaybackCheckpoint = { requestedPositionMs ->
         val localPlayer = player
         val explicitCheckpoint = requestedPositionMs != null
@@ -749,10 +778,25 @@ fun DramaPlayerScreen(
             }
         }
     }
+    fun retireUnresponsivePlayer() {
+        if (stream == null) return
+        monitor.foreground(false)
+        stream.player.pause()
+        stream.release()
+    }
     val closePlayer: () -> Unit = {
         savePlaybackCheckpoint(null)
+        if (monitor.unresponsive) retireUnresponsivePlayer()
         onBack()
     }
+    var nativePlaybackError by remember(player) { mutableStateOf(player?.playerError != null) }
+    // A replacement that required a new surface is prepared, but the window is not.
+    // Hold its exact seek position until Media3 confirms the first visible video frame.
+    val freshFrame = remember(player, playbackToken) {
+        if (preparedAtPosition && handoff.freshOutputToken == playbackToken) CompletableDeferred<Unit>() else null
+    }
+    // Snapshot the live point before the parent's navigation invalidates the playback token.
+    BackHandler(enabled = !lightsOut && !showNativeFullscreen && !isPosterPreview) { closePlayer() }
     LaunchedEffect(player, castingToTv) {
         if (player != null && castingToTv) {
             player.pause()
@@ -761,8 +805,13 @@ fun DramaPlayerScreen(
                 // The ready listener applies the exact-episode checkpoint
                 // before playWhenReady is enabled.
                 player.playWhenReady = false
+                player.setPlaybackSpeed(chosenSpeed)
                 player.prepare()
             } else if (player.playbackState == Player.STATE_READY) {
+                if (freshFrame != null && withTimeoutOrNull(2_000L) { freshFrame.await() } == null) {
+                    nativePlaybackError = true
+                    return@LaunchedEffect
+                }
                 if (!resumeApplied) {
                     val resumePosition = safeResumePositionMillis(initialPositionMs, player.duration)
                     if (resumePosition > 0L) player.seekTo(resumePosition)
@@ -780,13 +829,22 @@ fun DramaPlayerScreen(
         }
     }
 
-    var nativePlaybackError by remember(player) { mutableStateOf(player?.playerError != null) }
     var nativeBuffering by remember(player) { mutableStateOf(player?.playbackState == Player.STATE_BUFFERING) }
+    var wantsPlayback by remember(player) { mutableStateOf(player?.playWhenReady == true) }
     var nativeBufferingTimedOut by remember(player) { mutableStateOf(false) }
     var nativeRetryKey by remember(player) { mutableStateOf(0) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) { nativePlaybackError = true }
+            override fun onRenderedFirstFrame() { freshFrame?.complete(Unit) }
+            override fun onPlayerError(error: PlaybackException) {
+                if (resumeApplied && !latestCastingToTv && player != null && player.currentPosition > 0L) {
+                    savePlaybackCheckpoint(player.currentPosition)
+                }
+                nativePlaybackError = true
+            }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                wantsPlayback = playWhenReady
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 nativeBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
@@ -817,22 +875,38 @@ fun DramaPlayerScreen(
         onDispose {
             if (!latestCastingToTv) savePlaybackCheckpoint(null)
             player?.removeListener(listener)
-            player?.release()
         }
     }
-    LaunchedEffect(player, nativeBuffering, nativeRetryKey) {
+    // Preparation intentionally keeps playWhenReady false until the checkpoint is applied.
+    val waitingForPlayback = (nativeBuffering || monitor.clockStalled) && !castingToTv &&
+        (!resumeApplied || wantsPlayback)
+    LaunchedEffect(player, waitingForPlayback, nativeRetryKey) {
         nativeBufferingTimedOut = false
-        if (player != null && nativeBuffering) {
-            delay(15_000)
-            if (player.playbackState == Player.STATE_BUFFERING) nativeBufferingTimedOut = true
+        if (player != null && waitingForPlayback) {
+            delay(if (monitor.clockStalled) 11_000L else 15_000L)
+            if ((!resumeApplied || player.playWhenReady) &&
+                (player.playbackState == Player.STATE_BUFFERING || monitor.clockStalled)
+            ) nativeBufferingTimedOut = true
         }
     }
 
     val retryCurrentPlayback: () -> Unit = {
+        savePlaybackCheckpoint(null)
+        val rebuildPlayer = monitor.clockStalled || monitor.unresponsive
+        if (monitor.unresponsive) retireUnresponsivePlayer()
+        monitor.manualRetry()
         showPlaybackHelp = false
-        if (!usesSitePlayer && player != null && (nativePlaybackError || nativeBufferingTimedOut)) {
+        if (!usesSitePlayer && !rebuildPlayer && player != null && (nativePlaybackError || nativeBufferingTimedOut)) {
             nativePlaybackError = false
             nativeRetryKey++
+            // prepare() outside IDLE is a no-op. Stop loading but keep this timeline.
+            if (player.playbackState != Player.STATE_IDLE) {
+                val before = player.currentPosition
+                val restore = resumeApplied && before > 0 && player.isCurrentMediaItemSeekable &&
+                    !player.isCurrentMediaItemLive && !player.isCurrentMediaItemDynamic
+                player.stop()
+                if (restore && player.currentPosition != before) player.seekTo(before)
+            }
             player.prepare()
             player.playWhenReady = true
         } else {
@@ -860,13 +934,20 @@ fun DramaPlayerScreen(
         onDispose { dlnaController.close() }
     }
 
-    DisposableEffect(castableMedia, playback.episode?.id, castController, isPosterPreview, dlnaRenderer, castRetry, revision) {
-        if (!isPosterPreview && dlnaRenderer == null && shouldConfigureCast(castableMedia)) {
+    DisposableEffect(castableMedia, playback.episode?.id, castController, googleConnected,
+        isPosterPreview, dlnaRenderer, castRetry, revision) {
+        if (!isPosterPreview && dlnaRenderer == null && shouldConfigureCast(castableMedia, googleConnected)) {
+            castFailed = false
             castController.setMedia(
                 media = castableMedia,
                 title = dramaPlayerHeaderLabel(playback.titleName, playingLabel),
                 currentPositionMs = { latestPlayer?.currentPosition ?: 0L },
-                onRemotePlaybackStarted = { if (revision == selectionRevision) latestPlayer?.pause() },
+                onRemotePlaybackStarted = {
+                    if (revision == selectionRevision) {
+                        onPlaybackStarted(playbackToken)
+                        latestPlayer?.pause()
+                    }
+                },
                 onMessage = { if (revision == selectionRevision) castMessage = it },
                 onRemotePlaybackFinished = { onTvFinished(revision) },
                 onRemotePlaybackFailed = { if (revision == selectionRevision) castFailed = true }
@@ -896,7 +977,10 @@ fun DramaPlayerScreen(
         var playingObserved = false
         val finished = dlnaController.watchPlayback(renderer, target) {
             playingObserved = true
-            if (revision == selectionRevision) castMessage = "已投屏，正在电视上播放"
+            if (revision == selectionRevision) {
+                onPlaybackStarted(playbackToken)
+                castMessage = "已投屏，正在电视上播放"
+            }
         }
         if (revision != selectionRevision) return@LaunchedEffect
         if (finished) onTvFinished(revision)
@@ -916,11 +1000,28 @@ fun DramaPlayerScreen(
 
     // Retain a single PlayerView, its decoder and its surface when changing modes.
     // A second window has its own insets and can steal the player from the inline view.
-    val fullscreen = showNativeFullscreen && (player != null || (usesSitePlayer && siteFrameVisible)) && !castingToTv && !isPosterPreview
+    val fullscreen = showNativeFullscreen && (player != null || (usesSitePlayer && siteFrameVisible)) &&
+        !castingToTv && !isPosterPreview
+    // Give the surface its final size immediately. Build secondary controls on a
+    // separate frame, only on entry and rotation, never during a rebuffer or swap.
+    var toolsReady by remember(fullscreen) { mutableStateOf(isPosterPreview) }
+    LaunchedEffect(fullscreen) {
+        withFrameNanos { }
+        toolsReady = true
+    }
+    val episodeScroll = rememberLazyListState()
+    val sourceScroll = rememberLazyListState()
+    LaunchedEffect(episodes, playback.episode?.id) {
+        val current = episodes.indexOfFirst { it.id == playback.episode?.id }
+        if (current >= 0) episodeScroll.scrollToItem((current - 2).coerceAtLeast(0))
+    }
     val nativeOverlay = nativePlaybackOverlay(
-        resumeApplied, nativeBuffering, if (nativeBuffering) player?.currentPosition ?: 0L else 0L, fullscreen
+        resumeApplied, waitingForPlayback, if (waitingForPlayback) player?.currentPosition ?: 0L else 0L, fullscreen
     )
-    val canControl = player != null && !nativePlaybackError && !nativeBufferingTimedOut &&
+    // Without a failed media request an unresponsive renderer is not permission
+    // to probe another source. Offer a local restart while keeping fullscreen exit.
+    val restartNeeded = monitor.unresponsive && !monitor.clockStalled
+    val canControl = player != null && !restartNeeded && !nativePlaybackError && !nativeBufferingTimedOut &&
         nativeOverlay != NativePlaybackOverlay.Standby
     BackHandler(enabled = fullscreen) { showNativeFullscreen = false }
     if (fullscreen) {
@@ -961,7 +1062,11 @@ fun DramaPlayerScreen(
         }
         Box(
             modifier = (if (fullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
-                .height(if(lightsOut) (LocalConfiguration.current.screenHeightDp - 66).coerceAtLeast(160).dp else mediaHeight))
+                .height(when {
+                    lightsOut -> (LocalConfiguration.current.screenHeightDp - 66).coerceAtLeast(160).dp
+                    isPosterPreview -> playerLayout.previewMediaHeightDp.dp
+                    else -> (LocalConfiguration.current.screenWidthDp * 9 / 16).coerceIn(220, 380).dp
+                }))
                 .background(Color.Black),
             contentAlignment = androidx.compose.ui.Alignment.Center
         ) {
@@ -1022,8 +1127,12 @@ fun DramaPlayerScreen(
                     }
                 }
                 playback.isLoading -> PlayerStandby(playback, playback.message)
+                nativeUrl != null && player == null && !initFailed ->
+                    PlayerStandby(playback, "正在准备视频…", lastWatchedMs = initialPositionMs)
                 usesSitePlayer && playbackUrl != null -> SitePlayerWebView(
                     contextInfo = playback,
+                    monitor = monitor,
+                    allowAutoSwitch = autoRecover && initialPositionMs == 0L,
                     onPlaying = { onPlaybackStarted(playbackToken) },
                     onVisible = { siteFrameVisible = true },
                     episodeUrl = playbackUrl,
@@ -1035,14 +1144,32 @@ fun DramaPlayerScreen(
                 player != null -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
                     NativePlayerSurface(
                         player = player,
+                        monitor = monitor,
                         onFullscreen = { showNativeFullscreen = !showNativeFullscreen },
                         onCheckpoint = { savePlaybackCheckpoint(null) },
                         immersive = fullscreen || lightsOut,
                         fullscreen = fullscreen,
+                        showActions = toolsReady,
+                        surfaceGeneration = handoff.surfaceGeneration,
                         interactive = canControl,
                         modifier = Modifier.fillMaxSize()
                     )
-                    if (nativePlaybackError || nativeBufferingTimedOut) {
+                    if (nativePlaybackError && allowRecovery && !showPlaybackHelp && monitor.networkStopped) {
+                        Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                            PlayerLoadingIndicator("正在从当前位置恢复…")
+                            androidx.compose.material3.TextButton(onClick = monitor::finishFailureCheck) {
+                                Text("取消换源", color = Color.White)
+                            }
+                        }
+                    } else if (restartNeeded) {
+                        PlayerProblemPanel(
+                            title = "播放器没有响应",
+                            message = "可以从当前位置重新播放。",
+                            onRetry = retryCurrentPlayback,
+                            onSwitchSource = null,
+                            retryLabel = "重启播放器"
+                        )
+                    } else if (nativePlaybackError || nativeBufferingTimedOut) {
                         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .82f)), contentAlignment = androidx.compose.ui.Alignment.Center) {
                             PlayerProblemPanel(
                                 title = if (nativePlaybackError) "播放遇到问题" else "播放器加载较慢",
@@ -1066,7 +1193,8 @@ fun DramaPlayerScreen(
                 }
                 else -> PlayerProblemPanel(
                     title = "本集暂时无法播放",
-                    message = playback.message.ifBlank { "当前片源暂时不可用，请选择其他片源。" },
+                    message = if (initFailed) "播放器未能启动，请重试。" else
+                        playback.message.ifBlank { "当前片源暂时不可用，请选择其他片源。" },
                     onRetry = if (playback.episode != null &&
                         (playback.episode.sourceId == selectedSource?.id || episodes.isEmpty())) retryCurrentPlayback else null,
                     onSwitchSource = if (hasAlternativeSource) switchPlaybackSource else null
@@ -1078,7 +1206,7 @@ fun DramaPlayerScreen(
                 }
             }
         }
-        if (!lightsOut && !fullscreen) {
+        if (toolsReady && !lightsOut && !fullscreen) {
         if (!isPosterPreview && playback.episode != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=10.dp),
                 verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
@@ -1132,11 +1260,6 @@ fun DramaPlayerScreen(
         Column(Modifier.fillMaxWidth().padding(horizontal=16.dp).padding(bottom=26.dp),
             verticalArrangement=Arrangement.spacedBy(9.dp)) {
             if(episodes.isNotEmpty()){
-                val episodeScroll=rememberLazyListState()
-                LaunchedEffect(episodes,playback.episode?.id) {
-                    val current=episodes.indexOfFirst {it.id==playback.episode?.id}
-                    if(current>=0) episodeScroll.scrollToItem((current-2).coerceAtLeast(0))
-                }
                 LazyRow(state=episodeScroll,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     items(episodes,key={it.id}){episode->
                         val active=episode.id==playback.episode?.id
@@ -1152,7 +1275,7 @@ fun DramaPlayerScreen(
                 }
             }
             if(sources.isNotEmpty()) {
-                LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp),
+                LazyRow(state=sourceScroll, horizontalArrangement=Arrangement.spacedBy(8.dp),
                     verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
                     item { Word("片源",14,Color.LightGray) }
                     items(sources,key={it.id}) { item ->
@@ -1316,6 +1439,12 @@ fun DramaPlayerScreen(
     }
     if (showPlaybackHelp) {
         PlaybackHelpDialog(
+            monitor = monitor,
+            autoRecover = autoRecover,
+            onToggleRecovery = {
+                autoRecover = !autoRecover
+                localPreferences.edit().putBoolean("recover_at_position", autoRecover).apply()
+            },
             usesSitePlayer = usesSitePlayer,
             canSwitchSource = hasAlternativeSource,
             onRetry = retryCurrentPlayback,
@@ -1339,6 +1468,9 @@ private fun PlayerLoadingIndicator(message: String) {
 
 @Composable
 private fun PlaybackHelpDialog(
+    monitor: StreamMonitor,
+    autoRecover: Boolean,
+    onToggleRecovery: () -> Unit,
     usesSitePlayer: Boolean,
     canSwitchSource: Boolean,
     onRetry: () -> Unit,
@@ -1347,6 +1479,30 @@ private fun PlaybackHelpDialog(
 ) {
     CampSheet("播放帮助",true,onDismiss) {
         LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            item {
+                var lines by remember(monitor) { mutableStateOf(monitor.summary()) }
+                LaunchedEffect(monitor) {
+                    while (true) {
+                        delay(1_000)
+                        lines = monitor.summary()
+                    }
+                }
+                Word("播放诊断",17,Gold,bold=true)
+                for (line in lines) Word(line,14,Cloud,lines=3)
+            }
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Word("卡顿时自动换源",16,Cloud,Modifier.weight(1f),bold=true)
+                    androidx.compose.material3.Switch(
+                        checked = autoRecover, onCheckedChange = { onToggleRecovery() },
+                        modifier = Modifier.semantics { contentDescription = "卡顿时自动换源" },
+                        colors = androidx.compose.material3.SwitchDefaults.colors(
+                            checkedThumbColor = Cinema, checkedTrackColor = Gold
+                        )
+                    )
+                }
+                Word("播放中只在同一集能从当前时间续播时切换。找不到合适的线路就留在原片源。",14,Mist,lines=5)
+            }
             if (!usesSitePlayer) item {
                 Word("横拖画面预览时间，松手跳转。双击左右两侧快退或快进 10 秒，双击中间暂停或播放。按住画面临时加速到 2 倍，松手恢复。",15,Mist,lines=8)
             }
@@ -1498,11 +1654,14 @@ internal fun NativePlayerSurface(
     modifier: Modifier = Modifier,
     immersive: Boolean = false,
     fullscreen: Boolean = false,
-    interactive: Boolean
+    interactive: Boolean,
+    showActions: Boolean = true,
+    surfaceGeneration: Int = 0,
+    monitor: StreamMonitor? = null
 ) {
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     var video by remember(player) { mutableStateOf(player.videoSize) }
-    var manualScale by remember(player) { mutableStateOf<Float?>(null) }
+    var manualScale by remember { mutableStateOf<Float?>(null) }
     val fill = screenFillScale(video.width, video.height, video.pixelWidthHeightRatio, viewport.width, viewport.height)
     val automatic = fullscreen && fillByDefault(
         video.width, video.height, video.pixelWidthHeightRatio, viewport.width, viewport.height
@@ -1518,7 +1677,7 @@ internal fun NativePlayerSurface(
     val wantsPlayback = transport.wantsPlayback
     var draggedProgress by remember(player, immersive, interactive) { mutableStateOf<Float?>(null) }
     var dragOrigin by remember(player, immersive, interactive) { mutableStateOf<Long?>(null) }
-    var controls by remember(player, immersive, fullscreen) { mutableStateOf(true) }
+    var controls by remember(immersive, fullscreen) { mutableStateOf(true) }
     val checkpoint by rememberUpdatedState(onCheckpoint)
     fun togglePlayback(): String {
         return if (player.transport().wantsPlayback) {
@@ -1539,8 +1698,11 @@ internal fun NativePlayerSurface(
             checkpoint()
         }
     }
-    DisposableEffect(player, immersive) {
+    DisposableEffect(player, immersive, monitor) {
         val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady && monitor?.handingOff != true) controls = true
+            }
             override fun onEvents(player: Player, events: Player.Events) {
                 video = player.videoSize
                 isPlaying = player.isPlaying
@@ -1568,16 +1730,16 @@ internal fun NativePlayerSurface(
         }
     }
 
-    val progress = draggedProgress ?: if (durationMs > 0L) {
-        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-
     var quick by remember(player) { mutableStateOf(false) }
+    val manipulating = dragOrigin != null || draggedProgress != null || quick
+    DisposableEffect(monitor, manipulating) {
+        monitor?.manipulating = manipulating
+        onDispose { monitor?.manipulating = false }
+    }
     var hint by remember(player) { mutableStateOf<Pair<Long,String>?>(null) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     LaunchedEffect(hint) { if (hint!=null) { delay(870); hint=null } }
     // A rebuffer must neither reveal hidden controls nor restart the hide timer.
-    LaunchedEffect(wantsPlayback) { if (!wantsPlayback) controls = true }
     val accessibility = androidx.compose.ui.platform.LocalAccessibilityManager.current
     LaunchedEffect(immersive, fullscreen, controls, wantsPlayback, draggedProgress != null, quick, manualScale, interactive, accessibility) {
         if (immersive && interactive && wantsPlayback && controls && draggedProgress == null && !quick) {
@@ -1587,36 +1749,7 @@ internal fun NativePlayerSurface(
         }
     }
     Box(modifier = modifier.background(Color.Black).clipToBounds().onSizeChanged { viewport = it }) {
-        AndroidView(
-            factory = { viewContext ->
-                PlayerView(viewContext).apply {
-                    useController = false
-                    this.player = player
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    layoutParams = android.widget.FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, android.view.Gravity.CENTER
-                    )
-                }
-            },
-            update = { surface ->
-                if (surface.player !== player) surface.player = player
-                val mode = if (filled) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
-                if (surface.resizeMode != mode) surface.resizeMode = mode
-            },
-            onRelease = { it.player = null },
-            // Enlarge only the centred picture. Its controls, insets and gesture
-            // coordinates stay in window space, including for hard-coded bars.
-            modifier = Modifier.fillMaxSize().layout { measurable, bounds ->
-                val width = bounds.maxWidth
-                val height = bounds.maxHeight
-                val picture = measurable.measure(Constraints.fixed(
-                    (width * magnification).roundToInt(), (height * magnification).roundToInt()
-                ))
-                layout(width, height) {
-                    picture.place((width - picture.width) / 2, (height - picture.height) / 2)
-                }
-            }
-        )
+        NativeVideoPicture(player, filled, magnification, surfaceGeneration)
         // Keep the surface attached for Media3 preparation. Do not expose a
         // hidden seek bar, a false zero duration or gesture targets under the cover.
         if (!interactive) return@Box
@@ -1686,7 +1819,7 @@ internal fun NativePlayerSurface(
         val badge = when {
             quick -> "2×  快进中"
             draggedProgress != null -> {
-                val target = (progress.toDouble() * durationMs).roundToLong()
+                val target = ((draggedProgress ?: 0f).toDouble() * durationMs).roundToLong()
                 val from = dragOrigin ?: positionMs
                 val diff = (target - from) / 1000
                 formatVideoTime(target) + if (diff == 0L) "" else "    " + (if (diff > 0) "+" else "") + "$diff 秒"
@@ -1700,7 +1833,7 @@ internal fun NativePlayerSurface(
             .padding(top=if (fullscreen) 66.dp else 12.dp).campScene(when { quick->"quick"; draggedProgress!=null->"scrub"; else->hint?.first ?: 0L })
             .background(com.lovelyreader.ui.NightSky.copy(.88f),RoundedCornerShape(20.dp)).padding(horizontal=16.dp,vertical=7.dp)
             .semantics { if (draggedProgress == null) liveRegion = LiveRegionMode.Polite })
-        if (controls) Box(
+        if (controls) PlaybackTimeline(
             modifier = Modifier
                 .align(androidx.compose.ui.Alignment.BottomCenter)
                 .fillMaxWidth().campScene(controls,enabled=immersive)
@@ -1708,6 +1841,9 @@ internal fun NativePlayerSurface(
                 .then(if (fullscreen) Modifier.safeDrawingPadding() else Modifier)
                 .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
+            val progress = draggedProgress ?: if (durationMs > 0L) {
+                (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+            } else 0f
             val elapsed=formatVideoTime(if(draggedProgress!=null) (progress*durationMs).toLong() else positionMs)
             val total=if (durationMs > 0) formatVideoTime(durationMs) else "--:--"
             val splitClock = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.10f ||
@@ -1770,7 +1906,7 @@ internal fun NativePlayerSurface(
                 }
             }
         }
-        if (fullscreen && controls) {
+        if (fullscreen && controls && showActions) {
             Box(Modifier.align(androidx.compose.ui.Alignment.TopCenter).campScene(controls)) {
                 FullscreenActions(onFullscreen, scale, fill) { next ->
                     manualScale = next
@@ -1784,6 +1920,78 @@ internal fun NativePlayerSurface(
             }
         }
     }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun NativeVideoPicture(player: ExoPlayer, filled: Boolean, magnification: Float, generation: Int) {
+    AndroidView(
+        factory = { VideoPictureHost(it) },
+        update = { it.bind(player, filled, generation) },
+        onRelease = { it.disconnect() },
+        // Enlarge only the centred picture. Its controls, insets and gesture
+        // coordinates stay in window space, including for hard-coded bars.
+        modifier = Modifier.fillMaxSize().layout { measurable, bounds ->
+            val width = bounds.maxWidth
+            val height = bounds.maxHeight
+            val picture = measurable.measure(Constraints.fixed(
+                (width * magnification).roundToInt(), (height * magnification).roundToInt()
+            ))
+            layout(width, height) {
+                picture.place((width - picture.width) / 2, (height - picture.height) / 2)
+            }
+        }
+    )
+}
+
+// Keep the same measured AndroidView host. On an unresponsive decoder only, dispose
+// its entire window surface before inserting the fresh, match-parent PlayerView.
+@OptIn(UnstableApi::class)
+private class VideoPictureHost(context: Context) : android.widget.FrameLayout(context) {
+    private var picture: PlayerView? = null
+    private var generation = -1
+
+    fun bind(player: ExoPlayer, filled: Boolean, nextGeneration: Int) {
+        if (generation != nextGeneration) {
+            disconnect()
+            generation = nextGeneration
+        }
+        val surface = picture ?: newPicture().also {
+            picture = it
+            addView(it)
+            // A new SurfaceView waits for a window pre-draw. A static, fullscreen
+            // Compose tree can already be measured and have no other draw pending.
+            if (nextGeneration > 0) it.post {
+                if (it === picture && isAttachedToWindow) {
+                    rootView.requestLayout()
+                    rootView.postInvalidateOnAnimation()
+                }
+            }
+        }
+        if (surface.player !== player) surface.player = player
+        val mode = if (filled) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        if (surface.resizeMode != mode) surface.resizeMode = mode
+    }
+
+    private fun newPicture(): PlayerView {
+        // Compose owns the controls. Keep the Media3 shutter, subtitles and SurfaceView.
+        return LayoutInflater.from(context).inflate(
+            com.lovelyreader.R.layout.camp_video_player, this, false
+        ) as PlayerView
+    }
+
+    fun disconnect() {
+        val previous = picture ?: return
+        previous.player = null
+        removeView(previous)
+        picture = null
+    }
+}
+
+// This must stay non-inline. Only the timeline observes the half-second playback ticks.
+@Composable
+private fun PlaybackTimeline(modifier: Modifier, content: @Composable () -> Unit) {
+    Box(modifier) { content() }
 }
 
 // A full-width drag covers at most two minutes. Short clips allow fine control.
@@ -1823,7 +2031,7 @@ internal fun standbyEpisodeLabel(episode: String?, lastWatchedMs: Long): String?
     return if (label == null) stamp else "$label  ·  $stamp"
 }
 
-private fun formatVideoTime(milliseconds: Long): String {
+internal fun formatVideoTime(milliseconds: Long): String {
     val totalSeconds = (milliseconds / 1_000L).coerceAtLeast(0L)
     val hours = totalSeconds / 3_600L
     val minutes = (totalSeconds % 3_600L) / 60L
@@ -1840,6 +2048,8 @@ private fun SitePlayerWebView(
     hasAlternativeSource: Boolean = false,
     onSwitchSource: () -> Boolean = { false },
     probeForTv: Boolean = false,
+    monitor: StreamMonitor? = null,
+    allowAutoSwitch: Boolean = false,
     contextInfo: DramaPlaybackUiState? = null,
     onPlaying: () -> Unit = {},
     onVisible: () -> Unit = {},
@@ -1878,11 +2088,12 @@ private fun SitePlayerWebView(
             delay(650)
             if (!playerReady && !failed) retryHost = host
         }
-        val switching = !probeForTv && blocked && !playerReady && hasAlternativeSource && !stopped
+        val switching = !probeForTv && allowAutoSwitch && monitor?.started != true &&
+            blocked && !playerReady && hasAlternativeSource && !stopped
         LaunchedEffect(switching) {
             if (switching) {
                 delay(1200)
-                if (!currentSwitch()) stopped = true
+                if (blocked && !playerReady && monitor?.started != true && !currentSwitch()) stopped = true
             }
         }
         // A newly attached WebView may clear the whole drawing canvas before
@@ -1916,7 +2127,8 @@ private fun SitePlayerWebView(
                             onProviderFrameFailed = { if (!playerReady) providerFailed = true },
                             onBlocked = { if (!playerReady) blocked = true },
                             onDecodeError = { if (failedHost == null) failedHost = it },
-                            onMediaDiscovered = { currentMedia(it) }
+                            probeForTv = probeForTv,
+                            onMediaDiscovered = { if (monitor?.started != true) currentMedia(it) }
                         )
                         webViewClient = client
                         if (!probeForTv) {
@@ -1927,13 +2139,15 @@ private fun SitePlayerWebView(
                                 },
                                 onInsecureFrame = { client.onInsecureFrame(this) }
                             )
-                            observeSiteVideo(episodeUrl) { playing ->
+                            observeSiteVideo(episodeUrl) { signal ->
                                 if (client.active) {
+                                    monitor?.webEvent(signal)
+                                    if (signal == "waiting" || signal == "idle") return@observeSiteVideo
                                     playerReady = true
                                     providerFailed = false
                                     blocked = false
                                     currentVisible()
-                                    if (playing) currentPlaying()
+                                    if (signal == "playing") currentPlaying()
                                 }
                             }
                         }
@@ -2016,16 +2230,20 @@ private class SitePlayerWebViewClient(
     private val onProviderFrameFailed: () -> Unit,
     private val onBlocked: () -> Unit,
     private val onDecodeError: (String) -> Unit,
+    private val probeForTv: Boolean,
     private val onMediaDiscovered: (com.lovelyreader.video.VideoMediaLink) -> Unit
 ) : WebViewClient() {
     @Volatile var active = true
         private set
     private var insecureFrame = false
     private var providerRequested = false
+    private var pendingMedia: com.lovelyreader.video.VideoMediaLink? = null
+    private var mediaLocked = false
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
     fun release() {
         active = false
+        pendingMedia = null
         handler.removeCallbacksAndMessages(null)
         scripts?.close()
     }
@@ -2061,7 +2279,22 @@ private class SitePlayerWebViewClient(
 
     override fun onLoadResource(view: WebView, url: String) {
         if (!active) return
-        com.lovelyreader.video.runtimeMediaFromLoadedUrl(url)?.let(onMediaDiscovered)
+        if (!mediaLocked) {
+            val candidate = com.lovelyreader.video.runtimeMediaFromLoadedUrl(url)
+            if (candidate != null) {
+                if (probeForTv) {
+                    mediaLocked = true
+                    onMediaDiscovered(candidate)
+                } else if (pendingMedia == null) {
+                    pendingMedia = candidate
+                    handler.postDelayed({ confirmStartingMedia(view, candidate) }, 200)
+                } else if (pendingMedia != candidate) {
+                    // A playlist, preview or a second rendition makes request order ambiguous.
+                    mediaLocked = true
+                    pendingMedia = null
+                }
+            }
+        }
         if (isProviderFrameRequest(url, episodeUrl)) {
             providerRequested = true
             isolateProviderPlayer(view)
@@ -2070,6 +2303,19 @@ private class SitePlayerWebViewClient(
         }
         if (url.contains("quanzhantonglan.js", ignoreCase = true)) {
             for (delay in listOf(250L, 1_000L, 3_000L)) handler.postDelayed({ hideProviderAnnouncement(view) }, delay)
+        }
+    }
+
+    private fun confirmStartingMedia(view: WebView, candidate: com.lovelyreader.video.VideoMediaLink) {
+        fun eligible() = active && !mediaLocked && pendingMedia == candidate &&
+            isSitePlayerEntryPage(view.url.orEmpty(), episodeUrl)
+        if (!eligible()) return
+        view.evaluateJavascript(STARTING_VIDEO) { result ->
+            if (!eligible()) return@evaluateJavascript
+            mediaLocked = true
+            pendingMedia = null
+            val selected = runCatching { org.json.JSONTokener(result).nextValue() as? String }.getOrNull()
+            if (selected == candidate.playbackUrl) onMediaDiscovered(candidate)
         }
     }
 

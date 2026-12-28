@@ -4,18 +4,9 @@ import com.lovelyreader.video.VideoEpisode
 
 internal data class AdjacentEpisodes(val previous: VideoEpisode?, val next: VideoEpisode?)
 
-/**
- * Converts a stored Media3 position into a safe position for the next local
- * playback session. A position from the last few seconds is treated as a
- * completed episode so that a finished episode does not reopen on a blank
- * end-frame. Unknown/invalid durations deliberately disable seeking rather
- * than guessing across different source editions.
- */
+/** STATE_ENDED saves zero. An interrupted final scene still belongs to this episode. */
 internal fun safeResumePositionMillis(savedPositionMs: Long, durationMs: Long): Long {
-    if (savedPositionMs <= 1_500L || durationMs <= 0L) return 0L
-    val clamped = savedPositionMs.coerceIn(0L, durationMs)
-    val completionTolerance = minOf(10_000L, (durationMs / 20L).coerceAtLeast(1_000L))
-    return if (clamped >= (durationMs - completionTolerance).coerceAtLeast(0L)) 0L else clamped
+    return if (savedPositionMs > 0 && savedPositionMs < durationMs) savedPositionMs else 0L
 }
 
 internal fun adjacentEpisodes(current: VideoEpisode?, episodes: List<VideoEpisode>): AdjacentEpisodes {

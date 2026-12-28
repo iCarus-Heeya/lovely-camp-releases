@@ -1,5 +1,8 @@
 package com.lovelyreader.video
 
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -7,6 +10,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoSiteResolverTest {
+    private fun TestScope.resolver(
+        fetcher: VideoPageFetcher, store: VideoRootStore, clock: () -> Long = System::currentTimeMillis
+    ) = VideoSiteResolver(fetcher, store, StandardTestDispatcher(testScheduler), clock)
+
+    @Test fun productionParserValidatesACatalogueOnTheRealClock() = runBlocking {
+        val origin = "https://visible.example/catalogue"
+        val fetcher = FakePageFetcher(responses = mapOf(
+            ENTRY_URL to "<a href='$origin'>catalogue</a>",
+            origin to cataloguePage()
+        ))
+        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        assertEquals(origin, resolution.root?.url)
+    }
+
+
     @Test
     fun `resolver uses first external HTTPS link in document order`() = runTest {
         val fetcher = FakePageFetcher(
@@ -22,7 +40,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://first.example/path", resolution.root?.url)
         assertEquals(VideoRootResolutionStatus.RESOLVED, resolution.status)
@@ -42,7 +60,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://video.example", resolution.root?.url)
         assertEquals(listOf(ENTRY_URL, "https://video.example"), fetcher.requestedUrls)
@@ -58,7 +76,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, store).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, store).resolve(ENTRY_URL)
 
         assertNull(resolution.root)
         assertEquals(VideoRootResolutionStatus.UNAVAILABLE, resolution.status)
@@ -71,7 +89,7 @@ class VideoSiteResolverTest {
         val store = InMemoryVideoRootStore(cached)
         val fetcher = FakePageFetcher(failures = setOf(ENTRY_URL))
 
-        val resolution = VideoSiteResolver(fetcher, store).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, store).resolve(ENTRY_URL)
 
         assertEquals(cached, resolution.root)
         assertEquals(VideoRootResolutionStatus.USING_CACHED_ROOT, resolution.status)
@@ -91,7 +109,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://visible.example", resolution.root?.url)
     }
@@ -112,7 +130,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://visible.example", resolution.root?.url)
     }
@@ -130,7 +148,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://visible.example", resolution.root?.url)
     }
@@ -147,7 +165,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://image-first.example", resolution.root?.url)
         assertEquals(listOf(ENTRY_URL, "https://image-first.example"), fetcher.requestedUrls)
@@ -164,7 +182,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, store).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, store).resolve(ENTRY_URL)
 
         assertEquals(cached, resolution.root)
         assertEquals(VideoRootResolutionStatus.USING_CACHED_ROOT, resolution.status)
@@ -184,7 +202,7 @@ class VideoSiteResolverTest {
             failures = setOf("https://first-provider.example")
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertNull(resolution.root)
         assertEquals(VideoRootResolutionStatus.UNAVAILABLE, resolution.status)
@@ -207,7 +225,7 @@ class VideoSiteResolverTest {
             failures = setOf("https://offline-provider.example")
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertNull(resolution.root)
         assertEquals(VideoRootResolutionStatus.UNAVAILABLE, resolution.status)
@@ -222,7 +240,7 @@ class VideoSiteResolverTest {
             )
         )
 
-        val resolution = VideoSiteResolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
+        val resolution = resolver(fetcher, InMemoryVideoRootStore()).resolve(ENTRY_URL)
 
         assertEquals("https://catalogue.example", resolution.root?.url)
     }
@@ -230,7 +248,7 @@ class VideoSiteResolverTest {
     @Test
     fun `resolver replaces an unsafe HTTP cached root with the safe bootstrap when refresh fails`() = runTest {
         val store = InMemoryVideoRootStore(VideoSiteRoot("http://previous.example", validatedAtMillis = 10))
-        val resolution = VideoSiteResolver(
+        val resolution = resolver(
             FakePageFetcher(failures = setOf(ENTRY_URL)),
             store
         ).resolve(ENTRY_URL)
@@ -242,7 +260,7 @@ class VideoSiteResolverTest {
     @Test
     fun `resolver replaces an unsafe rentry cached root with the safe bootstrap when refresh fails`() = runTest {
         val store = InMemoryVideoRootStore(VideoSiteRoot("https://rentry.la/previous", validatedAtMillis = 10))
-        val resolution = VideoSiteResolver(
+        val resolution = resolver(
             FakePageFetcher(failures = setOf(ENTRY_URL)),
             store
         ).resolve(ENTRY_URL)
@@ -254,7 +272,7 @@ class VideoSiteResolverTest {
     @Test
     fun `first install uses the bundled safe root when the mutable entry cannot be reached`() = runTest {
         val store = InMemoryVideoRootStore()
-        val resolution = VideoSiteResolver(
+        val resolution = resolver(
             FakePageFetcher(failures = setOf(ENTRY_URL)),
             store
         ).resolve(ENTRY_URL)
@@ -293,7 +311,7 @@ class VideoSiteResolverTest {
             end to CatalogueHop.Page(cataloguePage())
         ))
         val store = InMemoryVideoRootStore()
-        val result = VideoSiteResolver(moving, store) { 77 }.resolve()
+        val result = resolver(moving, store) { 77 }.resolve()
         assertEquals(VideoSiteRoot(end, 77), result.root)
         assertEquals(store.load(),result.root)
         assertEquals(6,moving.visited.size)
@@ -308,7 +326,7 @@ class VideoSiteResolverTest {
             target to CatalogueHop.Page(cataloguePage())
         ),offline=true)
         val store = InMemoryVideoRootStore(VideoSiteRoot(start, 1))
-        val result = VideoSiteResolver(moving,store).resolve()
+        val result = resolver(moving,store).resolve()
         assertEquals(VideoRootResolutionStatus.RESOLVED,result.status)
         assertEquals(target,store.load()?.url)
         assertEquals(listOf(start,target),moving.visited)
@@ -322,7 +340,7 @@ class VideoSiteResolverTest {
                 "///site.example","/\\\\evil", "", "https://a.example/\r\ninjected")) {
             val moving = MovingCatalogue(start,mapOf(start to CatalogueHop.Redirect(302,location)))
             val store = InMemoryVideoRootStore()
-            assertNull(VideoSiteResolver(moving,store).resolve().root)
+            assertNull(resolver(moving,store).resolve().root)
             assertEquals(location,listOf(start),moving.visited)
             assertNull(store.load())
         }
@@ -333,11 +351,11 @@ class VideoSiteResolverTest {
         for (redirect in listOf(CatalogueHop.Redirect(301, ""), CatalogueHop.Redirect(302,"/?ref=again"),CatalogueHop.Redirect(304,"/hidden"),
                 CatalogueHop.Redirect(301,"#up"))) {
             val moving = MovingCatalogue(start, mapOf(start to redirect))
-            assertNull(VideoSiteResolver(moving,InMemoryVideoRootStore()).resolve().root)
+            assertNull(resolver(moving,InMemoryVideoRootStore()).resolve().root)
             assertEquals(listOf(start),moving.visited)
         }
         val moving = MovingCatalogue("$start/0",(0..6).associate { "$start/$it" to CatalogueHop.Redirect(307,"/${it+1}") })
-        assertNull(VideoSiteResolver(moving,InMemoryVideoRootStore()).resolve().root)
+        assertNull(resolver(moving,InMemoryVideoRootStore()).resolve().root)
         assertEquals(6,moving.visited.size)
     }
 
@@ -351,7 +369,7 @@ class VideoSiteResolverTest {
             cached.url to CatalogueHop.Page("maintenance")
         ))
         val store = InMemoryVideoRootStore(cached)
-        assertEquals(cached,VideoSiteResolver(moving,store).resolve().root)
+        assertEquals(cached,resolver(moving,store).resolve().root)
         assertEquals(cached,store.load())
         assertEquals(emptyList<String>(),moving.verified)
     }
@@ -374,7 +392,7 @@ class VideoSiteResolverTest {
                 next to CatalogueHop.Page(html)
             ))
             val store = InMemoryVideoRootStore()
-            assertNull(VideoSiteResolver(moving, store).resolve().root)
+            assertNull(resolver(moving, store).resolve().root)
             assertNull(store.load())
             assertEquals(emptyList<String>(), moving.verified)
         }
@@ -392,7 +410,7 @@ class VideoSiteResolverTest {
                 throw cancelled
             }
         }
-        val failure = runCatching { VideoSiteResolver(fetcher, store).resolve() }.exceptionOrNull()
+        val failure = runCatching { resolver(fetcher, store).resolve() }.exceptionOrNull()
         // Coroutine stack-trace recovery can wrap the original cancellation.
         assertTrue(failure is kotlinx.coroutines.CancellationException)
         assertTrue(generateSequence(failure) { it.cause }.any { it === cancelled })
@@ -414,7 +432,7 @@ class VideoSiteResolverTest {
                 return CatalogueHop.Page(cataloguePage())
             }
         }
-        val result = VideoSiteResolver(fetcher, store).resolve()
+        val result = resolver(fetcher, store).resolve()
         assertEquals(VideoRootResolutionStatus.USING_CACHED_ROOT, result.status)
         assertEquals(previous, result.root)
         assertEquals(previous, store.load())

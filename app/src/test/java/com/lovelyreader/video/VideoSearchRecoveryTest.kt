@@ -8,6 +8,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
@@ -18,6 +21,18 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VideoSearchRecoveryTest {
+    // Parser jobs and the two network budgets must use the same virtual clock.
+    private fun TestScope.adapter(fetcher: VideoPageFetcher, record: (String, String) -> Unit = { _, _ -> }) =
+        DefaultVideoSiteAdapter(fetcher, StandardTestDispatcher(testScheduler), record)
+
+    @Test fun productionParserCompletesBothSearchRoutesOnTheRealClock() = runBlocking {
+        val primary = Route(getPage = { "<html>unexpected page</html>" })
+        val trusted = Route(getPage = { form }, postPage = { _, _ -> title })
+        val result = DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "drama")
+        assertEquals(listOf("剧集"), result.map { it.name })
+        assertEquals(1, trusted.posts.size)
+    }
+
     private val root = VideoSiteRoot("https://video.example", 1)
     private val form = """<form action="/find" method="post"><input name="q"></form>"""
     private val title = """<a class="video-title" href="/title/one" data-title="剧集">剧集</a>"""
@@ -28,7 +43,7 @@ class VideoSearchRecoveryTest {
         val primary = Route(getPage = { "<html>unexpected page</html>" })
         val trusted = Route(getPage = { form }, postPage = { _, _ -> title })
         val events = mutableListOf<String>()
-        val result = DefaultVideoSiteAdapter(Routes(primary, trusted)) { _, event -> events += event }
+        val result = adapter(Routes(primary, trusted)) { _, event -> events += event }
             .search(root, "private-title")
         assertEquals(listOf("剧集"), result.map { it.name })
         assertEquals(listOf(root.url), trusted.gets)
@@ -42,7 +57,7 @@ class VideoSearchRecoveryTest {
         val trusted = Route(getPage = { url ->
             if (url == root.url) """<form action="/find" method="get"><input name="q"></form>""" else title
         })
-        val result = DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+        val result = adapter(Routes(primary, trusted)).search(root, "某剧")
         assertEquals(listOf("剧集"), result.map { it.name })
         assertEquals(listOf(root.url, "${root.url}/find?q=%E6%9F%90%E5%89%A7"), trusted.gets)
     }
@@ -51,11 +66,11 @@ class VideoSearchRecoveryTest {
     fun `only an explicitly empty trusted page is returned as no results`() = runTest {
         val primary = Route(getPage = { form }, postPage = { _, _ -> explicitEmpty })
         val emptyTrusted = Route(getPage = { form }, postPage = { _, _ -> explicitEmpty })
-        assertTrue(DefaultVideoSiteAdapter(Routes(primary, emptyTrusted)).search(root, "某剧").isEmpty())
+        assertTrue(adapter(Routes(primary, emptyTrusted)).search(root, "某剧").isEmpty())
 
         val badTrusted = Route(getPage = { form }, postPage = { _, _ -> "<html>unexpected</html>" })
         try {
-            DefaultVideoSiteAdapter(Routes(primary, badTrusted)).search(root, "某剧")
+            adapter(Routes(primary, badTrusted)).search(root, "某剧")
             fail("an unrecognised page must not be called an empty result")
         } catch (_: VideoSearchPageException) { }
     }
@@ -65,7 +80,7 @@ class VideoSearchRecoveryTest {
         val primary = Route(getPage = { "bad home" })
         val trusted = Route(getPage = { form }, postPage = { _, _ -> "<script>const x='共0条'</script>" })
         try {
-            DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+            adapter(Routes(primary, trusted)).search(root, "某剧")
             fail("script contents must not confirm an empty page")
         } catch (_: VideoSearchPageException) { }
     }
@@ -77,7 +92,7 @@ class VideoSearchRecoveryTest {
             """<!-- 共0条 --><p hidden>共0条</p><div style="display:none">共0条</div>"""
         })
         try {
-            DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+            adapter(Routes(primary, trusted)).search(root, "某剧")
             fail("hidden text must not confirm an empty page")
         } catch (_: VideoSearchPageException) { }
     }
@@ -86,7 +101,7 @@ class VideoSearchRecoveryTest {
     fun `slow primary cannot consume the trusted route budget even if cancellation is delayed`() = runTest {
         val primary = Route(getPage = { withContext(NonCancellable) { delay(25_000) }; "bad home" })
         val trusted = Route(getPage = { form }, postPage = { _, _ -> title })
-        val result = DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+        val result = adapter(Routes(primary, trusted)).search(root, "某剧")
         assertEquals(listOf("剧集"), result.map { it.name })
         assertEquals(10_000, testScheduler.currentTime)
         assertEquals(listOf(root.url), trusted.gets)
@@ -96,7 +111,7 @@ class VideoSearchRecoveryTest {
     fun `cancelling the search does not start the trusted route`() = runTest {
         val primary = Route(getPage = { delay(60_000); form })
         val trusted = Route(getPage = { form })
-        val task = launch { DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧") }
+        val task = launch { adapter(Routes(primary, trusted)).search(root, "某剧") }
         runCurrent()
         task.cancel()
         task.join()
@@ -124,7 +139,7 @@ class VideoSearchRecoveryTest {
         val primary = Route(getPage = { throw IOException("network") })
         val trusted = Route(getPage = { throw SSLHandshakeException("certificate") })
         try {
-            DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+            adapter(Routes(primary, trusted)).search(root, "某剧")
             fail("a TLS failure must be visible")
         } catch (error: SSLHandshakeException) {
             assertEquals("certificate", error.message)
@@ -137,7 +152,7 @@ class VideoSearchRecoveryTest {
         val primary = Route(getPage = { throw VideoHttpResponseException("HTTP 403", accessRestricted = true) })
         val trusted = Route(getPage = { form })
         try {
-            DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+            adapter(Routes(primary, trusted)).search(root, "某剧")
             fail("an explicit access restriction must be surfaced")
         } catch (_: VideoHttpResponseException) { }
         assertTrue(trusted.gets.isEmpty())
@@ -148,7 +163,7 @@ class VideoSearchRecoveryTest {
         val primary = Route(getPage = { "bad home" })
         val trusted = Route(getPage = { """<form action="https://outside.example/find"><input name="q"></form>""" })
         try {
-            DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧")
+            adapter(Routes(primary, trusted)).search(root, "某剧")
             fail("cross-origin forms must not be accepted")
         } catch (_: VideoSearchPageException) { }
         assertTrue(trusted.posts.isEmpty())
@@ -159,7 +174,7 @@ class VideoSearchRecoveryTest {
     fun `a normal successful search does not use the trusted route`() = runTest {
         val primary = Route(getPage = { form }, postPage = { _, _ -> title })
         val trusted = Route(getPage = { throw AssertionError("unexpected trusted route") })
-        assertEquals(1, DefaultVideoSiteAdapter(Routes(primary, trusted)).search(root, "某剧").size)
+        assertEquals(1, adapter(Routes(primary, trusted)).search(root, "某剧").size)
         assertTrue(trusted.gets.isEmpty())
     }
 

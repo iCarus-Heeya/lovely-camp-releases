@@ -23,5 +23,6 @@ internal fun canDownloadFromMedia(media: VideoMediaLink?): Boolean =
 
 internal fun canCastMedia(media: VideoMediaLink?): Boolean = castMediaTarget(media) != null
 
-/** Provider-only playback has no public media URL to hand to a Cast receiver. */
-internal fun shouldConfigureCast(media: VideoMediaLink?): Boolean = canCastMedia(media)
+/** Keep receiver discovery available, but only probe media for an actual Cast session. */
+internal fun shouldConfigureCast(media: VideoMediaLink?, connected: Boolean): Boolean =
+    connected && canCastMedia(media)

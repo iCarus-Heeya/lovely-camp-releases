@@ -9,5 +9,8 @@ interface VideoSiteAdapter {
 
     suspend fun loadMedia(root: VideoSiteRoot, episode: VideoEpisode): VideoMediaLink?
 
+    /** A short-lived lookup for one recovery attempt. Never cache signed media across attempts. */
+    fun forRecovery(): VideoSiteAdapter = this
+
     fun isDirectMp4(url: String): Boolean
 }

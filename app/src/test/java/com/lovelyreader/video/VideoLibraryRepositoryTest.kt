@@ -13,6 +13,79 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class VideoLibraryRepositoryTest {
     @Test
+    fun savedTabMetadataFindsOlderCheckpointsWithoutAnyRecentHistory() = runTest {
+        val old = VideoTitle("https://old.example/detail/42","追剧","https://old.example/detail/42")
+        val current = old.copy(id="https://new.example/detail/42", detailUrl="https://new.example/detail/42")
+        fun line(title: VideoTitle, tab: String, index: Int, label: String) =
+            VideoSource(title.id+"#source-"+tab+"-"+index,title.id,label,title.id+"#"+tab)
+        fun ep(source: VideoSource) = VideoEpisode(
+            source.id+"#episode-42", source.id, "第3集", "https://old.example/play/42/3", 0, source.titleId
+        )
+        val first = line(old,"stab81",0,"旧线:高清")
+        val moved = line(current,"stab81",2,"新线")
+        val other = line(current,"stab82",0,"新线")
+        val legacy = VideoEpisodeCheckpoint(videoEpisodeCheckpointKey(old,first,ep(first),legacy=true),51_730L,6L)
+        val watch = VideoWatchItem(videoWatchTitleKey(old),old,1L,trackedSourceId=first.watchSourceId())
+        val persistence = InMemoryVideoLibraryPersistence().apply {
+            snapshot = VideoLibrarySnapshot(watchlist=listOf(watch), checkpoints=listOf(legacy))
+        }
+        val library = VideoLibraryRepository(persistence,this)
+        assertNull(library.recentViewing())
+        assertEquals(51_730L,library.episodePosition(current,moved,ep(moved)))
+        assertEquals(0L,library.episodePosition(current,other,ep(other)))
+        assertEquals(0L,library.episodePosition(current,moved,ep(moved).copy(label="第4集")))
+        assertEquals(0L,library.episodePosition(current,moved,ep(moved).copy(url="https://old.example/play/42/4")))
+        library.recordEpisodePosition(current,moved,ep(moved),52_222L,7L)
+        library.removeWatchItem(watch.id)
+        advanceUntilIdle()
+        assertEquals(52_222L,VideoLibraryRepository(persistence,this).episodePosition(old,first,ep(first)))
+        val selectedOnly = InMemoryVideoLibraryPersistence().apply {
+            snapshot = VideoLibrarySnapshot(selectedSources=mapOf(old.id to first.id),checkpoints=listOf(legacy))
+        }
+        val reopened = VideoLibraryRepository(selectedOnly,this)
+        val reordered = line(old,"stab81",2,first.label)
+        reopened.selectSource(old.id,reordered.id)
+        assertEquals(51_730L,reopened.episodePosition(old,reordered,ep(reordered)))
+        assertEquals(0L,reopened.episodePosition(current,moved,ep(moved)))
+        reopened.recordEpisodePosition(old,reordered,ep(reordered),0L,8L)
+        advanceUntilIdle()
+        assertEquals(0L,VideoLibraryRepository(selectedOnly,this).episodePosition(old,first,ep(first)))
+    }
+
+    @Test
+    fun reorderedTabsRetainTheirOwnCheckpointAcrossDomainsAndCompletionWinsOverLegacyData() = runTest {
+        val persistence = InMemoryVideoLibraryPersistence()
+        val repository = VideoLibraryRepository(persistence,this)
+        val old = VideoTitle("https://old.example/detail/42","追剧","https://old.example/detail/42")
+        val current = old.copy(id="https://new.example/detail/42",detailUrl="https://new.example/detail/42")
+        fun line(title: VideoTitle,tab: String,index: Int,label: String) =
+            VideoSource(title.id+"#source-"+tab+"-"+index,title.id,label,title.id+"#"+tab)
+        fun ep(source: VideoSource, path: String) =
+            VideoEpisode(source.id+"#episode-"+path,source.id,"第3集",path,0,source.titleId)
+        val first = line(old,"stab81",0,"原线")
+        val moved = line(current,"stab81",2,"已改名")
+        val other = line(current,"stab82",0,"已改名")
+        val a = ep(first,"https://old.example/play/42/3")
+        val b = ep(moved,"https://new.example/play/42/3")
+        val legacy = VideoEpisodeCheckpoint(videoEpisodeCheckpointKey(old,first,a,legacy=true),51_730L,6L)
+        repository.mergeTransfer(VideoLibraryTransfer(checkpoints=listOf(legacy)))
+        assertEquals(51_730L,repository.episodePosition(old,first,a))
+        repository.recordViewing(old,first,a,51_730L,7L)
+        assertEquals(51_730L,repository.episodePosition(current,moved,b))
+        assertEquals(0L,repository.episodePosition(current,other,ep(other,b.url)))
+        assertEquals(0L,repository.episodePosition(current,moved,ep(moved,"https://new.example/play/42/4")))
+        assertEquals(0L,repository.episodePosition(current,moved.copy(url=current.id+"#stab99"),b))
+        repository.recordViewing(current,moved,b,51_730L,8L)
+        repository.recordEpisodePosition(current,moved,b,53_212L,9L)
+        advanceUntilIdle()
+        val reopened = VideoLibraryRepository(persistence,this)
+        assertEquals(53_212L,reopened.episodePosition(old,first,a))
+        reopened.recordEpisodePosition(current,moved,b,0L,10L)
+        advanceUntilIdle()
+        assertEquals(0L,VideoLibraryRepository(persistence,this).episodePosition(old,first,a))
+    }
+
+    @Test
     fun `watchlist alerts only when the same source has more regular episodes`() = runTest {
         val persistence = InMemoryVideoLibraryPersistence()
         val repository = VideoLibraryRepository(persistence, this)

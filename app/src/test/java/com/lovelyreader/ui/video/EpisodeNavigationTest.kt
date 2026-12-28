@@ -34,10 +34,13 @@ class EpisodeNavigationTest {
     }
 
     @Test
-    fun `resume position is clamped and completed episodes restart`() {
+    fun `unfinished scenes keep the exact checkpoint while completed or invalid ones restart`() {
         assertEquals(0L, safeResumePositionMillis(0L, 60_000L))
+        assertEquals(915L, safeResumePositionMillis(915L, 60_000L))
         assertEquals(32_000L, safeResumePositionMillis(32_000L, 60_000L))
-        assertEquals(0L, safeResumePositionMillis(59_500L, 60_000L))
+        assertEquals(59_500L, safeResumePositionMillis(59_500L, 60_000L))
+        assertEquals(0L, safeResumePositionMillis(60_000L, 60_000L))
+        assertEquals(0L, safeResumePositionMillis(-5L, 60_000L))
         assertEquals(0L, safeResumePositionMillis(90_000L, 60_000L))
         assertEquals(0L, safeResumePositionMillis(32_000L, 0L))
     }

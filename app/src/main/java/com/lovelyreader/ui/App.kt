@@ -154,7 +154,9 @@ fun LovelyReaderApp(
             library = VideoLibraryDramaStore(videoRepository),
             downloadEnqueuer = DramaDownloadEnqueuer(videoCoordinator::download),
             inspectDownloads = videoGateway::inspect
-        )
+        ).apply {
+            routeHistory = com.lovelyreader.ui.video.PlaybackHistory.local(appContext)
+        }
     }
     // The bundled catalog is a signed-in-app snapshot generated from public
     // TVmaze/IMDb metadata. It is a real release source, not a debug fixture;

@@ -1,6 +1,9 @@
 package com.lovelyreader.video
 
 import java.io.IOException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,6 +12,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DefaultVideoSiteAdapterTest {
+    @Test fun cancelledEpisodeDoesNotPublishAStalePageAfterTransportReturns() = runTest {
+        val episode = VideoEpisode("episode-1", "cloud-one", "1", "https://video.example/play/1", 0)
+        val adapter = DefaultVideoSiteAdapter(object : VideoPageFetcher by FakePageFetcher() {
+            override suspend fun get(url: String): String {
+                currentCoroutineContext().cancel()
+                return "<video src='https://cdn.example/late.mp4'></video>"
+            }
+        })
+        var returned = false
+        val job = launch {
+            adapter.loadMedia(root, episode)
+            returned = true
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertFalse(returned)
+    }
+
+    @Test fun recoveryReusesOnlyTheSameDetailDocumentWithinASingleAttempt() = runTest {
+        val root = VideoSiteRoot("https://stream.example", 1L)
+        val detail = root.url + "/series"
+        val one = VideoSource("a", detail, "A", "$detail#stab1")
+        val two = VideoSource("b", detail, "B", "$detail#stab2")
+        val page = "<div id=stab1><a href=/a>1</a></div><div id=stab2><a href=/b>1</a></div>"
+        val fetcher = FakePageFetcher(mapOf(
+            detail to page, root.url + "/b" to "<video src='https://cdn.example/b.mp4'></video>"
+        ))
+        val adapter = DefaultVideoSiteAdapter(fetcher)
+        val lookup = adapter.forRecovery()
+        assertEquals("a", lookup.loadEpisodes(root, one).single().sourceId)
+        val ep = lookup.loadEpisodes(root, two).single()
+        assertEquals("b", ep.sourceId)
+        assertEquals(listOf(detail), fetcher.requestedUrls)
+        assertEquals("https://cdn.example/b.mp4", lookup.loadMedia(root, ep)?.playbackUrl)
+        lookup.loadMedia(root, ep)
+        assertTrue(lookup.loadEpisodes(root, one.copy(url = "https://elsewhere.example/series")).isEmpty())
+        adapter.forRecovery().loadEpisodes(root, one)
+        assertEquals(listOf(detail, ep.url, ep.url, detail), fetcher.requestedUrls)
+    }
+
     private val root = VideoSiteRoot("https://video.example", validatedAtMillis = 1)
 
     @Test

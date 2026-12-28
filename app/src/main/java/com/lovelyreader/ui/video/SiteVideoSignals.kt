@@ -22,7 +22,7 @@ internal fun blockedPlayerFrame(message: String, episode: String): Boolean {
 // A standard HTML video event can reveal a cross-origin player without reading
 // its DOM, media URL, clock or credentials. The only native endpoint is on
 // catalogue origins. Accept status from the visible player, not other frames.
-internal fun WebView.observeSiteVideo(episode: String, onFrame: (playing: Boolean) -> Unit) {
+internal fun WebView.observeSiteVideo(episode: String, onFrame: (signal: String) -> Unit) {
     val origins = episodeOrigins(episode)
     if (origins.isEmpty() ||
         !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) ||
@@ -30,34 +30,34 @@ internal fun WebView.observeSiteVideo(episode: String, onFrame: (playing: Boolea
     WebViewCompat.addWebMessageListener(this, "CampFrameStatus", origins) { view, message, origin, main, _ ->
         if (!main || message.type != androidx.webkit.WebMessageCompat.TYPE_STRING || origin.toString().trimEnd('/') !in origins ||
             !isSitePlayerEntryPage(view.url.orEmpty(), episode)) return@addWebMessageListener
-        when (message.data) {
-            "frame" -> onFrame(false)
-            "playing" -> onFrame(true)
+        when (val signal = message.data) {
+            "frame", "playing", "waiting", "idle" -> onFrame(signal)
         }
     }
     WebViewCompat.addDocumentStartJavaScript(this, VIDEO_EVENTS, setOf("*"))
 }
 
-private val VIDEO_EVENTS = """
+internal val VIDEO_EVENTS = """
     (function () {
       if (location.protocol !== 'https:') return;
       const topPage = window === window.top;
       if (!topPage && window.parent !== window.top) return;
-      let sent = 0;
+      let sent = '';
       function notify(status) {
-        const next = status === 'playing' ? 2 : 1;
-        if (sent >= next) return;
+        if (sent === status || (status === 'frame' && sent)) return;
+        if (status === 'waiting' && sent !== 'playing') return;
+        if (status === 'idle' && sent !== 'playing' && sent !== 'waiting') return;
         if (topPage) {
           if (!window.CampFrameStatus) return;
           window.CampFrameStatus.postMessage(status);
         } else {
           window.parent.postMessage('camp-video:' + status, '*');
         }
-        sent = next;
+        sent = status;
       }
       if (topPage && window.CampFrameStatus) {
         window.addEventListener('message', function (event) {
-          if (!event.isTrusted || (event.data !== 'camp-video:frame' && event.data !== 'camp-video:playing')) return;
+          if (!event.isTrusted || !['camp-video:frame','camp-video:playing','camp-video:waiting','camp-video:idle'].includes(event.data)) return;
           const frames = document.querySelectorAll('.MacPlayer iframe[src]');
           for (const frame of frames) {
             if (frame.contentWindow !== event.source || frame.id === 'buffer' ||
@@ -70,12 +70,39 @@ private val VIDEO_EVENTS = """
       function observe(event) {
         const video = event.target;
         if (!event.isTrusted || !(video instanceof HTMLVideoElement) ||
-            video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+            !video.videoWidth || !video.videoHeight) return;
         if (topPage && !video.closest('.MacPlayer')) return;
+        if (video.seeking || ['pause','ended','seeking'].includes(event.type)) {
+          notify('idle');
+          return;
+        }
+        if (event.type === 'waiting') {
+          if (!video.paused && !video.ended) notify('waiting');
+          return;
+        }
+        if (video.readyState < 2 || video.ended) return;
         notify(!video.paused && (event.type === 'playing' || event.type === 'timeupdate') ? 'playing' : 'frame');
       }
-      ['loadeddata','canplay','playing','timeupdate'].forEach(function(type) {
+      ['loadeddata','canplay','playing','timeupdate','waiting','seeking','pause','ended'].forEach(function(type) {
         document.addEventListener(type, observe, true);
       });
+    })();
+""".trimIndent()
+
+
+// The only address eligible for local promotion is the browser's public media request
+// for the sole visible, unplayed video in the catalogue's own player. Never inspect frames.
+internal val STARTING_VIDEO = """
+    (function () {
+      if (window !== window.top || location.protocol !== 'https:') return null;
+      const videos = document.querySelectorAll('.MacPlayer video');
+      if (videos.length !== 1) return null;
+      const video = videos[0];
+      if (!video.clientWidth || !video.clientHeight || video.currentTime !== 0 ||
+          video.seeking || video.ended || video.mediaKeys || video.srcObject ||
+          !video.currentSrc || !video.currentSrc.startsWith('https://')) return null;
+      const style = getComputedStyle(video);
+      if (style.visibility !== 'visible' || style.opacity === '0') return null;
+      return video.currentSrc;
     })();
 """.trimIndent()

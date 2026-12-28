@@ -2,6 +2,8 @@ package com.lovelyreader.video
 
 import java.net.URI
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 
 interface VideoPageFetcher {
     suspend fun get(url: String): String
@@ -28,11 +30,20 @@ interface VideoRootStore {
     fun save(root: VideoSiteRoot)
 }
 
-class VideoSiteResolver(
+class VideoSiteResolver internal constructor(
     private val pageFetcher: VideoPageFetcher,
     private val rootStore: VideoRootStore,
+    parserDispatcher: CoroutineDispatcher,
     private val clock: () -> Long = System::currentTimeMillis
 ) {
+    constructor(
+        pageFetcher: VideoPageFetcher,
+        rootStore: VideoRootStore,
+        clock: () -> Long = System::currentTimeMillis
+    ) : this(pageFetcher, rootStore, Dispatchers.Default, clock)
+
+    private val adapter by lazy { DefaultVideoSiteAdapter(pageFetcher, parserDispatcher) }
+
     suspend fun resolve(entryUrl: String = DEFAULT_ENTRY_URL): VideoRootResolution =
         kotlinx.coroutines.withTimeoutOrNull(18_000L) { resolveWithinBudget(entryUrl) }
             ?: cachedOrBootstrap(rootStore.load()?.takeIf(::isAllowedCachedRoot), "片源地址刷新超时。")
@@ -103,8 +114,6 @@ class VideoSiteResolver(
         }
         return cachedOrUnavailable(cached, "片源网站暂时不可用。")
     }
-
-    private val adapter by lazy { DefaultVideoSiteAdapter(pageFetcher) }
 
     private fun resolveCatalogueLink(base: URI, raw: String): URI? {
         val value = raw.trim()

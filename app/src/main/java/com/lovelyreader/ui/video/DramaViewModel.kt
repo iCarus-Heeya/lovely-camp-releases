@@ -23,16 +23,22 @@ import com.lovelyreader.video.mergeVideoTitleMetadata
 import com.lovelyreader.video.VideoEpisode
 import com.lovelyreader.video.VideoMediaLink
 import com.lovelyreader.video.VideoRecentViewing
+import com.lovelyreader.video.matchesSavedTab
 import com.lovelyreader.video.VideoWatchItem
 import com.lovelyreader.video.VideoLibraryTransfer
 import com.lovelyreader.video.latestNumberedVideoEpisode
-import com.lovelyreader.video.videoEpisodeCheckpointKey
 import com.lovelyreader.video.videoPageRoute
 import com.lovelyreader.video.watchSource
 import com.lovelyreader.video.watchSourceId
 import com.lovelyreader.video.videoWatchTitleKey
 import com.lovelyreader.video.isTransientVideoNetworkFailure
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -201,7 +207,9 @@ data class DramaPlaybackUiState(
     val message: String = "",
     val initialPositionMs: Long = 0L,
     val playbackToken: Int = 0,
-    val restoringEpisode: String? = null
+    val restoringEpisode: String? = null,
+    /** Stable across verified in-place transfers, distinct on a new user request. */
+    val sessionToken: Int = playbackToken
 )
 
 /**
@@ -259,7 +267,8 @@ class DramaViewModel(
     val watchlistRefreshing: StateFlow<Boolean> = _watchlistRefreshing.asStateFlow()
     private val _watchlistMessage = MutableStateFlow("")
     val watchlistMessage: StateFlow<String> = _watchlistMessage.asStateFlow()
-    private val playbackOwners = linkedMapOf<Int, PlaybackOwner>()
+    private var playbackOwner: PlaybackOwner? = null
+    internal var routeHistory = PlaybackHistory()
     private var attemptedEpisodeTitle: Pair<String, String>? = null
     private val attemptedPlaybackSources = linkedSetOf<String>()
 
@@ -520,7 +529,9 @@ class DramaViewModel(
                 candidate.id == title.id || candidate.detailUrl == title.detailUrl
             } ?: title
             val mergedTitle = mergeVideoTitleMetadata(searchTitle, detail.title)
-            val orderedSources = library.orderSources(mergedTitle.id, detail.sources.map { it.copy(titleId = mergedTitle.id) })
+            val orderedSources = routeHistory.rank(
+                library.orderSources(mergedTitle.id, detail.sources.map { it.copy(titleId = mergedTitle.id) })
+            )
             val orderedDetail = detail.copy(title = mergedTitle, sources = orderedSources)
             _selectedTitle.value = DramaDetailUiState(detail = orderedDetail, message = "请选择播放源")
             if (watched) {
@@ -528,7 +539,10 @@ class DramaViewModel(
                 _watchlist.value = library.watchlist()
             }
             val selected = orderedSources.firstOrNull { it.id == library.selectedSourceId(mergedTitle.id) }
-                ?: lastSource?.let { last -> orderedSources.firstOrNull { matchesSavedSource(it.id,last) } }
+                ?: lastSource?.let { last ->
+                    orderedSources.singleOrNull { matchesSavedSource(it.id, last) }
+                        ?: orderedSources.singleOrNull { it.matchesSavedTab(last) }
+                }
                 ?: orderedSources.firstOrNull()
             if (selected == null) {
                 _selectedTitle.value = DramaDetailUiState(detail = orderedDetail, message = "这部剧暂未提供可用播放源")
@@ -574,6 +588,7 @@ class DramaViewModel(
         _selectedEpisodeIds.value = emptySet()
         if (preservePlayback) {
             playbackRequest++
+            playbackOwner = null
         } else {
             pendingPlaybackEpisode = null
             closePlayback()
@@ -682,8 +697,9 @@ class DramaViewModel(
         } else {
             detail.sources
         }.filter { it.id != current.id && it.id !in unavailablePlaybackSources }
-        val next = candidates.firstOrNull { it.id !in attemptedPlaybackSources }
-            ?: candidates.firstOrNull() ?: return false
+        val ranked = routeHistory.rank(candidates)
+        val next = ranked.firstOrNull { it.id !in attemptedPlaybackSources }
+            ?: ranked.firstOrNull() ?: return false
         unavailablePlaybackSources += current.id
         return beginPlaybackSourceSwitch(next, episode)
     }
@@ -774,6 +790,7 @@ class DramaViewModel(
         }
         attemptedPlaybackSources += source.id
         val request = ++playbackRequest
+        playbackOwner = null
         _playback.value = DramaPlaybackUiState(
             titleName = titleName,
             episode = episode,
@@ -802,15 +819,8 @@ class DramaViewModel(
                     message = "当前片源没有可播放的地址，可以重试或选择其他片源。"
                 )
             } else {
-                val owner = PlaybackOwner(title, source, episode)
-                playbackOwners.entries.removeAll { it.value.key == owner.key }
-                playbackOwners[request] = owner
-                while (playbackOwners.size > 6) playbackOwners.remove(playbackOwners.keys.first())
-                // An episode document can be a blank gateway. Do not overwrite the last
-                // working source or history until the video actually starts.
-                if (media.playbackMode == com.lovelyreader.video.VideoPlaybackMode.DIRECT_MEDIA) {
-                    recordStarted(owner)
-                }
+                // Resolving a URL does not prove that the stream plays.
+                playbackOwner = PlaybackOwner(title, source, episode)
                 DramaPlaybackUiState(
                     titleName = titleName, episode = episode, media = media, posterUrl = posterUrl,
                     playbackToken = request, initialPositionMs = library.episodePosition(title, source, episode)
@@ -821,6 +831,7 @@ class DramaViewModel(
 
     fun closePlayback() {
         playbackRequest++
+        playbackOwner = null
         detailRequest++
         pendingResumeViewing = null
         pendingPlaybackEpisode = null
@@ -841,13 +852,147 @@ class DramaViewModel(
     }
 
     private data class PlaybackOwner(val title: VideoTitle, val source: VideoSource, val episode: VideoEpisode) {
-        val key = videoEpisodeCheckpointKey(title, source, episode)
         var started = false
     }
 
+    private fun activeOwner(token: Int): PlaybackOwner? {
+        val current = _playback.value
+        if (token != playbackRequest || current.playbackToken != token || current.isLoading) return null
+        return playbackOwner?.takeIf {
+            it.episode == current.episode && it.source == _selectedSource.value &&
+                it.title.id == _selectedTitle.value.detail?.title?.id
+        }
+    }
+
+    internal fun reportRoute(token: Int, score: Int) {
+        val owner = activeOwner(token) ?: return
+        routeHistory.record(owner.source, score)
+    }
+
+    // A blocking page read can outlive a cancelled coroutine. Keep one slot for a different
+    // route and cap outstanding work even when a help sheet or a new episode interrupts us.
+    private val recoveryLookups = Semaphore(2)
+
+    internal class RecoverySearch(val window: CoroutineScope, var spare: VideoSiteAdapter?) {
+        val tried = mutableSetOf<String>()
+        val urls = mutableSetOf<String>()
+        val pending = mutableListOf<Deferred<RecoveryRoute?>>()
+        val hasMore get() = pending.isNotEmpty() || tried.size < 3
+        fun cancel() {
+            pending.forEach { it.cancel() }
+            pending.clear()
+        }
+    }
+
+    internal fun newRecoverySearch(window: CoroutineScope = scope) =
+        siteAdapter?.let { RecoverySearch(window, it.forRecovery()) }
+
+    /** Resolve in isolation. Neither the selected source nor either checkpoint changes during a probe. */
+    internal suspend fun findRecovery(
+        token: Int, playingUrl: String, search: RecoverySearch? = null
+    ): RecoveryRoute? {
+        val owner = activeOwner(token)?.takeIf { it.started } ?: return null
+        val root = rootStatus.value.root ?: return null
+        val provider = siteAdapter ?: return null
+        val round = search ?: newRecoverySearch() ?: return null
+        val options = routeHistory.rank(selectedTitle.value.detail?.sources.orEmpty()).filter {
+            it.titleId == owner.title.id && it.id != owner.source.id &&
+                it.id !in attemptedPlaybackSources && it.id !in unavailablePlaybackSources
+        }
+        fun start(source: VideoSource) {
+            round.tried.add(source.id)
+            // Concurrent requests must never share the mutable, single-document cache.
+            val adapter = round.spare ?: provider.forRecovery()
+            round.spare = null
+            round.pending += round.window.async {
+                // The screen waits only for the route budget. The ViewModel owns and bounds any
+                // underlying blocking I/O until it returns. A late result cannot commit a route.
+                val lookup = scope.async {
+                    recoveryLookups.withPermit {
+                        runCatchingCancellable {
+                            if (activeOwner(token) !== owner) return@runCatchingCancellable null
+                            val episodes = adapter.loadEpisodes(root, source).filter {
+                                it.sourceId == source.id && (it.titleId.isBlank() || it.titleId == owner.title.id)
+                            }.sortedBy { it.position }
+                            ensureActive()
+                            val episode = recoveryEpisode(owner.episode, episodes) ?: return@runCatchingCancellable null
+                            if (activeOwner(token) !== owner) return@runCatchingCancellable null
+                            val media = adapter.loadMedia(root, episode)
+                                ?.takeIf { compatibleRecoveryMedia(it, playingUrl) } ?: return@runCatchingCancellable null
+                            RecoveryRoute(token, source, episode, episodes, media)
+                        }.getOrNull()
+                    }
+                }
+                try {
+                    withTimeoutOrNull(3_500L) { lookup.await() }
+                } finally {
+                    if (!lookup.isCompleted) lookup.cancel()
+                    else if (!lookup.isCancelled) round.spare = adapter
+                }
+            }
+        }
+
+        suspend fun firstReady() = select<Deferred<RecoveryRoute?>> {
+            round.pending.forEach { item -> item.onAwait { item } }
+        }
+        try {
+            while (activeOwner(token) === owner) {
+                val next = if (round.tried.size < 3) options.firstOrNull { it.id !in round.tried } else null
+                if (round.pending.isEmpty()) {
+                    start(next ?: return null)
+                    continue
+                }
+                // Give the preferred route a head start. Keep the other result if the
+                // winner's actual video later fails verification. Never race two decoders.
+                val done = if (next != null && round.pending.size == 1) {
+                    val ready = withTimeoutOrNull(1_200L) { firstReady() }
+                    if (ready == null) {
+                        if (activeOwner(token) !== owner) return null
+                        start(next)
+                        continue
+                    }
+                    ready
+                } else firstReady()
+                round.pending.remove(done)
+                val route = done.await() ?: continue
+                if (activeOwner(token) === owner && round.urls.add(route.media.playbackUrl)) return route
+            }
+            return null
+        } finally {
+            if (search == null) round.cancel()
+        }
+    }
+
+    /** Called on the player thread only after the paused replacement has buffered at the exact position. */
+    internal fun commitRecovery(route: RecoveryRoute, stalled: PlaybackPoint, prepared: PlaybackPoint): Int? {
+        val old = activeOwner(route.token)?.takeIf { it.started } ?: return null
+        if (!stalled.accepts(prepared) || route.source.id in attemptedPlaybackSources ||
+            route.source.titleId != old.title.id || route.episode.sourceId != route.source.id ||
+            route.source !in selectedTitle.value.detail?.sources.orEmpty() ||
+            recoveryEpisode(old.episode, route.episodes) != route.episode
+        ) return null
+        val owner = PlaybackOwner(old.title, route.source, route.episode)
+        val now = System.currentTimeMillis()
+        library.recordEpisodePosition(old.title, old.source, old.episode, stalled.position, now)
+        // Change the active identity before the old player's final pause or disposal callback.
+        val next = ++playbackRequest
+        playbackOwner = owner
+        attemptedPlaybackSources += route.source.id
+        episodesRequest++
+        _selectedSource.value = route.source
+        _sourceEpisodes.value = route.episodes
+        _selectedEpisodeIds.value = emptySet()
+        library.recordEpisodePosition(owner.title, owner.source, owner.episode, stalled.position, now)
+        recordStarted(owner)
+        _playback.value = _playback.value.copy(
+            episode = route.episode, media = route.media, playbackToken = next,
+            initialPositionMs = stalled.position, message = ""
+        )
+        return next
+    }
+
     fun confirmPlayback(token: Int) {
-        if (token != playbackRequest || token != _playback.value.playbackToken) return
-        playbackOwners[token]?.let(::recordStarted)
+        activeOwner(token)?.let(::recordStarted)
     }
 
     private fun recordStarted(owner: PlaybackOwner) {
@@ -863,13 +1008,13 @@ class DramaViewModel(
 
     /** A final disposal callback can arrive after switching away from this episode. */
     fun recordPlaybackPosition(playbackToken: Int, positionMs: Long) {
-        val owner = playbackOwners[playbackToken]?.takeIf { it.started } ?: return
+        val owner = activeOwner(playbackToken)?.takeIf { it.started } ?: return
         library.recordEpisodePosition(owner.title, owner.source, owner.episode, positionMs, System.currentTimeMillis())
         refreshRecentViewingState()
     }
 
     fun restoreDramaBackup(transfer: VideoLibraryTransfer) {
-        playbackOwners.clear()
+        playbackOwner = null
         library.mergeTransfer(transfer)
         _watchlist.value = library.watchlist()
         refreshRecentViewingState()
@@ -1006,8 +1151,9 @@ class DramaViewModel(
                 }
                 return@launch
             }
-            val sources = library.orderSources(detail.title.id, detail.sources)
-            val source = sources.firstOrNull { source -> matchesSavedSource(source.id, recent.sourceId) }
+            val sources = routeHistory.rank(library.orderSources(detail.title.id, detail.sources))
+            val exactSource = sources.singleOrNull { matchesSavedSource(it.id, recent.sourceId) }
+            val source = exactSource ?: sources.singleOrNull { it.matchesSavedTab(recent.sourceId) }
             _selectedTitle.value = DramaDetailUiState(detail = detail.copy(sources = sources), message = "请选择播放源")
             if (source == null) {
                 _playback.value = DramaPlaybackUiState(message = "上次使用的播放源已不可用，请重新选择播放源。")
@@ -1028,7 +1174,13 @@ class DramaViewModel(
             val episodes = episodesResult.getOrDefault(emptyList())
                 .filter { it.sourceId == source.id }.sortedBy { it.position }
             _sourceEpisodes.value = episodes
-            val episode = findSavedEpisode(episodes, recent)
+            val episode = if (exactSource != null) findSavedEpisode(episodes, recent) else {
+                // A different display index needs positive episode identity, never just a label.
+                val path = recent.episodeId.takeIf { it.startsWith(recent.sourceId + "#episode-") }
+                    ?.substringAfter("#episode-")?.let(::videoPageRoute)
+                episodes.singleOrNull { path != null && videoPageRoute(it.url) == path &&
+                    it.label.trim() == recent.episodeLabel?.trim() }
+            }
             if (episode == null) {
                 _playback.value = DramaPlaybackUiState(message = "上次观看的剧集已不可用，请重新选择。")
                 return@launch
