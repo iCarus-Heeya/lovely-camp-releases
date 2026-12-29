@@ -519,6 +519,38 @@ class DramaViewModelTest {
         assertTrue(viewModel.searchResults.value.results.isEmpty())
     }
 
+    @Test fun helpRetryRequestsFreshPageButDoesNotStartPlaybackOrMarkTheNextEpisodeAsARetry() = runTest {
+        val title = VideoTitle("drama", "Drama", "https://video.example/title/drama")
+        val source = VideoSource("s", title.id, "线路")
+        val episodes = (1..2).map { VideoEpisode("e$it", source.id, "第${it}集", "https://video.example/$it", it, title.id) }
+        val library = FakeLibrary().apply { recentEpisodeId = "last-working" }
+        val vm = DramaViewModel(
+            FakeResolver(VideoRootResolution(VideoSiteRoot("https://video.example", 1L), VideoRootResolutionStatus.RESOLVED, "ok")),
+            FakeAdapter(VideoTitleDetail(title, listOf(source)), mapOf(source.id to episodes),
+                episodes.associate { it.id to VideoMediaLink(it.url, playbackMode = VideoPlaybackMode.SITE_PLAYER) }),
+            library, null, this
+        )
+        advanceUntilIdle()
+        vm.openTitle(title)
+        advanceUntilIdle()
+        vm.openEpisode(episodes.first())
+        advanceUntilIdle()
+        val first = vm.playback.value
+        assertFalse(first.refreshWebPage)
+        vm.retryPlayback()
+        advanceUntilIdle()
+        val retry = vm.playback.value
+        assertTrue(retry.refreshWebPage)
+        assertEquals(first.episode, retry.episode)
+        assertTrue(first.playbackToken != retry.playbackToken)
+        vm.confirmPlayback(first.playbackToken)
+        assertEquals("last-working", library.recentEpisodeId)
+        vm.openEpisode(episodes.last())
+        advanceUntilIdle()
+        assertFalse(vm.playback.value.refreshWebPage)
+        assertEquals(0, library.viewingCalls)
+    }
+
     @Test
     fun `a blank web player never replaces viewing history and old frames cannot confirm a switch`() = runTest {
         val title = VideoTitle("drama", "Drama", "https://video.example/title/drama")

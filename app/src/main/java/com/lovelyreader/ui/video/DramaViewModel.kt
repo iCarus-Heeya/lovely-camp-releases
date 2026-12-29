@@ -209,7 +209,9 @@ data class DramaPlaybackUiState(
     val playbackToken: Int = 0,
     val restoringEpisode: String? = null,
     /** Stable across verified in-place transfers, distinct on a new user request. */
-    val sessionToken: Int = playbackToken
+    val sessionToken: Int = playbackToken,
+    /** Retry from the help sheet resolves the episode again and must also refresh WebView. */
+    val refreshWebPage: Boolean = false
 )
 
 /**
@@ -730,7 +732,7 @@ class DramaViewModel(
         val episode = playback.value.episode ?: return
         val source = selectedSource.value ?: return
         if (episode.sourceId == source.id && sourceEpisodes.value.any { it.id == episode.id }) {
-            openEpisode(episode)
+            openEpisode(episode, refreshWebPage = true)
         } else {
             beginPlaybackSourceSwitch(source, episode)
         }
@@ -769,7 +771,9 @@ class DramaViewModel(
         }
     }
 
-    fun openEpisode(episode: VideoEpisode) {
+    fun openEpisode(episode: VideoEpisode) = openEpisode(episode, refreshWebPage = false)
+
+    private fun openEpisode(episode: VideoEpisode, refreshWebPage: Boolean) {
         val root = rootStatus.value.root
         val adapter = siteAdapter
         val source = selectedSource.value
@@ -823,7 +827,8 @@ class DramaViewModel(
                 playbackOwner = PlaybackOwner(title, source, episode)
                 DramaPlaybackUiState(
                     titleName = titleName, episode = episode, media = media, posterUrl = posterUrl,
-                    playbackToken = request, initialPositionMs = library.episodePosition(title, source, episode)
+                    playbackToken = request, initialPositionMs = library.episodePosition(title, source, episode),
+                    refreshWebPage = refreshWebPage
                 )
             }
         }

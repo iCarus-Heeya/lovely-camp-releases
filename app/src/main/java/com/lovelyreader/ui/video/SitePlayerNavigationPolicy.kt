@@ -90,6 +90,16 @@ internal fun isFatalSitePlayerRequest(
     episodePageUrl: String
 ): Boolean = isProviderFrameRequest(candidate, episodePageUrl)
 
+/** An optional resource on the same host is not the provider iframe itself. */
+internal fun matchesProviderFrameRequest(candidate: String, frames: List<String>): Boolean {
+    fun normalized(value: String): URI? {
+        val uri = runCatching { URI(value.substringBefore('#')).normalize() }.getOrNull() ?: return null
+        return uri.takeIf { it.isAbsolute && !it.host.isNullOrBlank() && isAllowedSitePlayerNavigation(value) }
+    }
+    val failed = normalized(candidate) ?: return false
+    return frames.any { normalized(it) == failed }
+}
+
 /**
  * Keep the provider inside the catalogue page's iframe.  Direct top-level
  * navigation drops the opaque provider query/referer and is rejected by

@@ -8,6 +8,15 @@ import org.junit.Test
 
 class SitePlayerNavigationPolicyTest {
     @Test
+    fun `only a matching iframe navigation is fatal, not an optional same-origin request`() {
+        val frame = "https://player.example/frame?url=episode"
+        assertTrue(matchesProviderFrameRequest(frame, listOf(frame + "#start")))
+        assertTrue(matchesProviderFrameRequest("https://PLAYER.example/frame?url=episode", listOf(frame)))
+        assertFalse(matchesProviderFrameRequest("https://player.example/track?url=pixel", listOf(frame)))
+        assertFalse(matchesProviderFrameRequest("https://player.example/frame?url=other", listOf(frame)))
+        assertFalse(matchesProviderFrameRequest("not a url", listOf(frame)))
+    }
+    @Test
     fun `site player user agent follows browser shape instead of Android WebView marker`() {
         val webViewAgent = "Mozilla/5.0 (Linux; Android 12; Pixel 6 Build/SQ3A) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36 wv"
 

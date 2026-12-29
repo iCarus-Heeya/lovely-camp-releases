@@ -23,6 +23,16 @@ internal fun canDownloadFromMedia(media: VideoMediaLink?): Boolean =
 
 internal fun canCastMedia(media: VideoMediaLink?): Boolean = castMediaTarget(media) != null
 
+/** A site player can try to identify media after the user selects a receiver. */
+internal fun canSelectCastDevice(media: VideoMediaLink?): Boolean =
+    canCastMedia(media) || (media != null && !media.isEncrypted &&
+        media.playbackMode == VideoPlaybackMode.SITE_PLAYER &&
+        isAllowedSitePlayerNavigation(media.playbackUrl))
+
+/** A cast-only discovery must not replace an already playing site player. */
+internal fun castPlaybackMedia(local: VideoMediaLink?, discoveredForTv: VideoMediaLink?): VideoMediaLink? =
+    discoveredForTv ?: local
+
 /** Keep receiver discovery available, but only probe media for an actual Cast session. */
 internal fun shouldConfigureCast(media: VideoMediaLink?, connected: Boolean): Boolean =
     connected && canCastMedia(media)

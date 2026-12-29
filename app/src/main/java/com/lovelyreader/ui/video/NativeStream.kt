@@ -193,9 +193,19 @@ internal class StreamMonitor(
     private var penalties = 0
     private var foreground = false
     private var webPlaying = false
+    private var webFailure: SitePlayerFailure? = null
     var bandwidth = 0L
         private set
     var note = ""
+
+    fun webFailure(failure: SitePlayerFailure) { webFailure = failure }
+    fun clearWebFailure() { webFailure = null }
+
+    // A decoded frame can arrive before the user presses play, or without the JS bridge.
+    fun webFrameReady() {
+        clearWebFailure()
+        if (firstFrame == null) firstFrame = SystemClock.elapsedRealtime() - created
+    }
 
     fun foreground(active: Boolean) {
         foreground = active
@@ -397,9 +407,10 @@ internal class StreamMonitor(
         fun rate(bps: Long) = if (bps <= 0) "待测" else String.format(Locale.ROOT, "%.2f Mbps", bps / 1_000_000.0)
         val elapsed = "中途等待 $waitCount 次 · 共 ${seconds(session.previousMs + waits.totalMs(now))}"
         val first = firstFrame?.let { "首帧 ${seconds(it)}" } ?: "等待画面"
-        val native = stream ?: return listOf(
+        val native = stream ?: return listOfNotNull(
             "网页播放 · $first",
             if (started) elapsed else "尚未收到网页的播放信号",
+            webFailure?.let { "网页错误：${it.description()}" },
             "仅统计网页上报的等待。无法核对进度时保留当前线路。"
         )
         val player = native.player
