@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
-  "feedVersion": "2026-12-28.1130-tvmaze-dee623eb7749c8c4",
-  "generatedAt": "2026-12-28T11:30:04Z",
-  "dataAsOf": "2026-12-28T11:30:04Z",
-  "expiresAt": "2026-12-29T11:30:04Z",
-  "staleUntil": "2027-01-04T11:30:04Z",
+  "feedVersion": "2026-12-29.1058-tvmaze-178bc64931a429b8",
+  "generatedAt": "2026-12-29T10:58:38Z",
+  "dataAsOf": "2026-12-29T10:58:38Z",
+  "expiresAt": "2026-12-30T10:58:38Z",
+  "staleUntil": "2027-01-05T10:58:38Z",
   "itemPath": "items.ndjson.gz",
-  "itemBytes": 7706,
-  "itemSha256": "b9c3ab1cbf469f1128f06d3c97b84efc14942148bf1758db595f5cda05453348",
+  "itemBytes": 7727,
+  "itemSha256": "2bf8618d3c4f0182f9477cd8607e5bcee08fa32edc58eb78c65ec8b5fdb14c5f",
   "catalogIndex": {
-    "catalogVersion": "2026-12-28.1130-tvmaze",
-    "generatedAt": "2026-12-28T11:30:04Z",
+    "catalogVersion": "2026-12-29.1058-tvmaze",
+    "generatedAt": "2026-12-29T10:58:38Z",
     "methodologyVersion": "tvmaze-upcoming-rated-30-days-v1",
     "identityMapVersion": "tvmaze-id-v1",
     "sourcePolicy": "tvmaze-only",
     "itemCount": 243,
     "metadataCoverage": {
       "year": 243,
-      "genre": 176,
+      "genre": 174,
       "total": 243,
       "poster": 0
     },
@@ -125,6 +125,10 @@
           "label": "西部"
         },
         {
+          "id": "谍战",
+          "label": "谍战"
+        },
+        {
           "id": "超自然",
           "label": "超自然"
         },
@@ -186,12 +190,12 @@
         1973,
         1972,
         1970,
+        1968,
         1966,
         1965,
         1964,
         1963,
         1962,
-        1960,
         1954,
         1952,
         1948,
@@ -208,7 +212,7 @@
       "sourcePolicy": "tvmaze-only"
     },
     "itemAsset": "items.ndjson.gz",
-    "catalogFingerprint": "dee623eb7749c8c4",
+    "catalogFingerprint": "178bc64931a429b8",
     "sourceStatuses": [
       {
         "sourceId": "tvmaze",
