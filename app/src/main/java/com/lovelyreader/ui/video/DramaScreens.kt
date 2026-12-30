@@ -8,6 +8,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.util.Log
 import com.lovelyreader.video.PlayerScriptRecovery
+import com.lovelyreader.video.EntryConnection
 import com.lovelyreader.video.isPlayerDecodingFailure
 import com.lovelyreader.video.playerAssetHost
 import android.webkit.ConsoleMessage
@@ -2160,6 +2161,7 @@ private fun SitePlayerWebView(
     }
     // A fresh request must not discard a known script decoding fix for this page.
     var retryHost by remember(episodeUrl, token) { mutableStateOf<String?>(null) }
+    var recoveryTarget by remember(episodeUrl, token) { mutableStateOf<String?>(null) }
     var lastIncident by remember(episodeUrl, token) { mutableStateOf<SiteIncident?>(null) }
     val currentMedia by rememberUpdatedState(onMediaDiscovered)
     val currentAmbiguous by rememberUpdatedState(onAmbiguousMedia)
@@ -2173,11 +2175,15 @@ private fun SitePlayerWebView(
         var mainFrameFailed by remember { mutableStateOf(false) }
         var providerFailed by remember { mutableStateOf(false) }
         var siteFailure by remember { mutableStateOf<SitePlayerFailure?>(null) }
+        var connection by remember { mutableStateOf<EntryConnection?>(null) }
+        var failedEntry by remember { mutableStateOf<String?>(null) }
         var blocked by remember { mutableStateOf(false) }
         var failedHost by remember { mutableStateOf<String?>(null) }
         var loadTimedOut by remember { mutableStateOf(false) }
         var stopped by remember { mutableStateOf(false) }
         fun refresh(mode: SiteRequest) {
+            recoveryTarget = if (probeForTv || blocked || playerReady || monitor?.started == true) null
+                else siteFailure?.nextEntryTarget(mode, failedEntry, recoveryTarget, connection)
             requestMode = mode
             retryKey++
         }
@@ -2187,7 +2193,7 @@ private fun SitePlayerWebView(
             siteFailure = failure
             monitor?.webFailure(failure)
             if (!probeForTv) {
-                val incident = SiteIncident(System.currentTimeMillis(), requestMode, failure)
+                val incident = SiteIncident(System.currentTimeMillis(), requestMode, failure, connection = connection)
                 lastIncident = incident
                 SitePlaybackIncidents.record(context, incident)
             }
@@ -2202,7 +2208,7 @@ private fun SitePlayerWebView(
                 monitor?.webFrameReady()
                 currentVisible()
             }
-            lastIncident?.let { SitePlaybackIncidents.frame(context, it, requestMode) }
+            lastIncident?.let { SitePlaybackIncidents.frame(context, it, requestMode, connection) }
             lastIncident = null
         }
         val failed = mainFrameFailed || providerFailed || blocked
@@ -2276,6 +2282,12 @@ private fun SitePlayerWebView(
                         val client = SitePlayerWebViewClient(
                             episodeUrl = episodeUrl,
                             scripts = scripts,
+                            recoveryTarget = recoveryTarget.takeUnless { probeForTv },
+                            onFailedEntry = { failedEntry = it },
+                            onConnection = { route ->
+                                connection = route
+                                lastIncident = lastIncident?.let { SitePlaybackIncidents.connected(context, it, route) }
+                            },
                             onPlayerReady = ::frameReady,
                             onEntryPageFinished = { entryPageFinished = true },
                             onMainFrameFailed = { failure ->
@@ -2307,6 +2319,7 @@ private fun SitePlayerWebView(
                                 if (client.active) {
                                     monitor?.webEvent(signal)
                                     if (signal == "waiting" || signal == "idle") return@observeSiteVideo
+                                    client.finishStartup()
                                     frameReady()
                                     if (signal == "playing") currentPlaying()
                                 }
@@ -2319,7 +2332,7 @@ private fun SitePlayerWebView(
                         }
                         // This keyed AndroidView has a single navigation owner. Recomposition
                         // must not restart a provider that has moved from www to the mobile site.
-                        post { if (client.active) loadUrl(episodeUrl) }
+                        post { if (client.active) client.start(this) }
                     }
                 },
                 update = { webView ->
@@ -2358,6 +2371,7 @@ private fun SitePlayerWebView(
                     } else {
                         PlayerProblemPanel(
                             title = when {
+                                !blocked && siteFailure?.stage == SitePlayerFailure.Stage.Entry -> "播放页面连接失败"
                                 !blocked -> "播放器连接失败"
                                 hasAlternativeSource -> "已拦截不安全的跳转"
                                 else -> "这集暂时没有可用线路"
@@ -2381,6 +2395,7 @@ private fun SitePlayerWebView(
                 }
                 SitePlayerFeedback.Loading -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
                     if (contextInfo != null) PlayerStandby(contextInfo, when {
+                        recoveryTarget != null -> "正在用备用连接打开本集…"
                         requestMode != SiteRequest.Initial -> "正在重新连接当前片源…"
                         scripts != null -> "正在重新加载播放器组件…"
                         else -> "正在连接播放器…"
@@ -2396,6 +2411,9 @@ private fun SitePlayerWebView(
 private class SitePlayerWebViewClient(
     private val episodeUrl: String,
     private val scripts: PlayerScriptRecovery?,
+    private val recoveryTarget: String?,
+    private val onFailedEntry: (String) -> Unit,
+    onConnection: (EntryConnection) -> Unit,
     private val onPlayerReady: () -> Unit,
     private val onEntryPageFinished: () -> Unit,
     private val onMainFrameFailed: (SitePlayerFailure) -> Unit,
@@ -2413,18 +2431,28 @@ private class SitePlayerWebViewClient(
     private var pendingMedia: com.lovelyreader.video.VideoMediaLink? = null
     private var mediaLocked = false
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val entry = if (recoveryTarget != null) SiteEntryLoader(episodeUrl, onConnection, onMainFrameFailed) else null
+
+    fun start(view: WebView) {
+        if (entry != null && recoveryTarget != null) entry.start(view, recoveryTarget) else view.loadUrl(episodeUrl)
+    }
 
     fun release() {
         active = false
+        entry?.close()
         pendingMedia = null
         handler.removeCallbacksAndMessages(null)
         scripts?.close()
     }
 
+    fun finishStartup() { entry?.finishStartup() }
+
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        !isAllowedSitePlayerNavigation(request.url.toString())
+        !isAllowedSitePlayerNavigation(request.url.toString()) || entry?.followAlias(view, request) == true
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+        if (!active) return null
+        entry?.intercept(request)?.let { return it }
         // Fetch/XHR media is not guaranteed to reach onLoadResource. Observe
         // the same public request for the explicitly requested TV probe only.
         if (active && probeForTv && !request.isForMainFrame && request.method.equals("GET", ignoreCase = true)) {
@@ -2515,8 +2543,14 @@ private class SitePlayerWebViewClient(
         if (!active) return
         val failure = SitePlayerFailure(SitePlayerFailure.Stage.Entry, SitePlayerFailure.Kind.Network,
             error.errorCode, transport = SitePlayerFailure.Transport.parse(error.description))
-        if (request.isForMainFrame) return onMainFrameFailed(failure)
         val url = request.url.toString()
+        if (request.isForMainFrame) {
+            val location = if (request.method == "GET") entryLocation(episodeUrl, url)
+                else SitePlayerFailure.Entry.Other
+            val document = failure.copy(entry = location)
+            if (document.retryEntryConnection()) onFailedEntry(url)
+            return onMainFrameFailed(document)
+        }
         if (scripts == null && providerRequested && isPlayerDecodingFailure(error.description.toString())) {
             playerAssetHost(url, request.method, false, request.requestHeaders)?.let(onDecodeError)
         }
@@ -2606,7 +2640,7 @@ private class SitePlayerWebViewClient(
         ) { result ->
             if (!active || !isSitePlayerEntryPage(view.url.orEmpty(), episodeUrl)) return@evaluateJavascript
             when (result) {
-                "\"video\"" -> onPlayerReady()
+                "\"video\"" -> { finishStartup(); onPlayerReady() }
                 "\"blank\"" -> if (insecureFrame) onBlocked()
             }
         }

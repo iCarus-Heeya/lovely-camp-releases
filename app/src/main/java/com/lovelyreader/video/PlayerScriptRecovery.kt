@@ -49,11 +49,7 @@ internal fun decodePlayerScript(code: Int, headers: Headers, body: InputStream):
     if (length !in 1L..MAX_WIRE_BYTES.toLong()) return null
     // Preserve response policy headers, including nosniff, CSP, CORP and CORS.
     // Do not concatenate duplicate policy headers or invent a script MIME type.
-    val outHeaders = linkedMapOf<String, String>()
-    for (name in headers.names()) {
-        if (name.lowercase() in setOf("content-encoding", "content-length", "transfer-encoding", "connection")) continue
-        outHeaders[name] = headers.values(name).singleOrNull() ?: return null
-    }
+    val outHeaders = playerResponseHeaders(headers) ?: return null
     val encoded = body.readBounded(length.toInt()) ?: return null
     if (encoded.size.toLong() != length) return null
     val plain = try {
@@ -67,7 +63,17 @@ internal fun decodePlayerScript(code: Int, headers: Headers, body: InputStream):
     return PlayerScript(mime, outHeaders, plain)
 }
 
-private fun InputStream.readBounded(limit: Int): ByteArray? {
+internal fun playerResponseHeaders(headers: Headers): Map<String, String>? {
+    if (headers["Set-Cookie"] != null || headers["Set-Cookie2"] != null || headers["Content-Range"] != null) return null
+    val result = linkedMapOf<String, String>()
+    for (name in headers.names()) {
+        if (name.lowercase() in setOf("content-encoding", "content-length", "transfer-encoding", "connection")) continue
+        result[name] = headers.values(name).singleOrNull() ?: return null
+    }
+    return result
+}
+
+internal fun InputStream.readBounded(limit: Int): ByteArray? {
     val output = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {
@@ -78,29 +84,52 @@ private fun InputStream.readBounded(limit: Int): ByteArray? {
     }
 }
 
+internal fun decodeEntryScript(code: Int, received: Headers, body: InputStream): PlayerScript? {
+    if (code != 200 || received["Content-Disposition"] != null) return null
+    val headers = anonymousEntryHeaders(received) ?: return null
+    if (headers["Content-Encoding"] != null) return decodePlayerScript(code, headers, body)
+    val type = headers.values("Content-Type").singleOrNull() ?: return null
+    val mime = type.substringBefore(';').trim().lowercase()
+    if (mime !in SCRIPT_MIMES || mime == "text/plain") return null
+    if (!hasOnlyUtf8Parameters(type)) return null
+    val policy = playerResponseHeaders(headers) ?: return null
+    val bytes = body.readBounded(MAX_SCRIPT_BYTES) ?: return null
+    if (bytes.isEmpty() || bytes.any { it == 0.toByte() }) return null
+    return PlayerScript(mime, policy, bytes)
+}
+
 /** One short-lived WebView retry. Never proxies a document, range, authenticated request or redirect. */
-internal class PlayerScriptRecovery(private val failedHost: String) : AutoCloseable {
-    private val remaining = AtomicInteger(8)
+internal class PlayerScriptRecovery(
+    private val failedHost: String,
+    private val entryClient: OkHttpClient? = null
+) : AutoCloseable {
+    private val remaining = AtomicInteger(if (entryClient == null) 8 else 16)
     private val calls = mutableSetOf<Call>()
     private var closed = false
 
     fun load(url: String, method: String, mainFrame: Boolean, headers: Map<String, String>): PlayerScript? {
         if (playerAssetHost(url, method, mainFrame, headers) != failedHost) return null
+        if (entryClient != null) {
+            val referrer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: return null
+            if (playerEntryUrl(referrer)?.host != failedHost ||
+                playerEntryUrl(url)?.encodedPath?.substringAfterLast('.')?.lowercase() !in setOf("js", "mjs")) return null
+        }
         if (remaining.getAndDecrement() <= 0) return null
         return try {
             val request = Request.Builder().url(url).apply {
                 headers.forEach { (key, value) -> header(key, value) }
-                header("Accept-Encoding", "br, gzip")
+                if (entryClient == null) header("Accept-Encoding", "br, gzip")
             }.build()
             val target = request.url
             if (!target.isHttps || target.host != failedHost || target.port != 443) return null
             if (ProxySelector.getDefault()?.select(target.toUri())?.any { it.type() != Proxy.Type.DIRECT } == true) return null
-            val call = client.newCall(request)
+            val call = (entryClient ?: client).newCall(request)
             if (!register(call)) return null
             try {
                 call.execute().use { response ->
                     val body = response.body ?: return null
-                    decodePlayerScript(response.code, response.headers, body.byteStream())
+                    if (entryClient != null) decodeEntryScript(response.code, response.headers, body.byteStream())
+                    else decodePlayerScript(response.code, response.headers, body.byteStream())
                 }
             } finally {
                 unregister(call)

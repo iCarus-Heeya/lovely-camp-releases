@@ -1,5 +1,7 @@
 package com.lovelyreader.ui.video
 
+import com.lovelyreader.video.EntryConnection
+import com.lovelyreader.video.EntryResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -7,6 +9,69 @@ import org.junit.Test
 
 class SitePlayerFailureTest {
     private val unavailable = SitePlayerFailure(SitePlayerFailure.Stage.Provider, SitePlayerFailure.Kind.Http, 404)
+
+    @Test fun connectionRecoveryIsLimitedToThisMainDocumentIncludingObservedMobileAlias() {
+        val url = "https://www.example.test/play/5?line=b"
+        val alias = "https://m.example.test/play/5?line=b"
+        assertEquals(SitePlayerFailure.Entry.Episode, entryLocation(url,url))
+        assertEquals(SitePlayerFailure.Entry.Alias, entryLocation(url,alias))
+        for (other in listOf(alias+"a", "https://m.example.test/play/6?line=b", "http://www.example.test/play/5?line=b",
+            "https://unrelated.test/play/5?line=b")) {
+            assertEquals(SitePlayerFailure.Entry.Other, entryLocation(url,other))
+        }
+        val first = SitePlayerFailure(SitePlayerFailure.Stage.Entry, SitePlayerFailure.Kind.Network, -6,
+            entry = entryLocation(url,url))
+        assertTrue(first.retryEntryConnection())
+        assertTrue(first.copy(entry = entryLocation(url, alias)).retryEntryConnection())
+        assertFalse(first.copy(entry = SitePlayerFailure.Entry.Other).retryEntryConnection())
+        assertFalse(first.copy(entry = null).retryEntryConnection())
+        assertFalse(first.copy(stage = SitePlayerFailure.Stage.Provider).retryEntryConnection())
+        assertFalse(first.copy(kind = SitePlayerFailure.Kind.Http, code = 503).retryEntryConnection())
+        for (code in listOf(-9,-11,-16,-4,-5)) assertFalse(first.copy(code=code).retryEntryConnection())
+        for (type in listOf("ERR_TUNNEL_CONNECTION_FAILED","ERR_PROXY_CONNECTION_FAILED",
+            "ERR_BLOCKED_BY_CLIENT", "ERR_INTERNET_DISCONNECTED")) {
+            val event = first.copy(transport = requireNotNull(SitePlayerFailure.Transport.parse("net::$type")))
+            assertFalse(event.canRefresh())
+            assertFalse(event.retryEntryConnection())
+        }
+    }
+
+    @Test fun nativeFailureDoesNotInventAWebViewErrorOrRepeatAnAutomaticRequest() {
+        for (route in listOf(EntryConnection.Dns, EntryConnection.Timeout, EntryConnection.Connect, EntryConnection.Tls)) {
+            val issue = EntryResult.Failed(route).asPlayerFailure()
+            assertFalse(issue.canRefresh())
+            assertEquals(route != EntryConnection.Tls, issue.retryEntryConnection())
+            assertFalse(issue.description().contains("（-"))
+        }
+        val forbidden = EntryResult.Failed(EntryConnection.Http, 429, true).asPlayerFailure()
+        assertTrue(forbidden.retryAfter)
+        assertFalse(forbidden.retryEntryConnection())
+        assertFalse(forbidden.canRefresh())
+        val url = "https://www.example.test/play/5"
+        val temporary = EntryResult.Failed(EntryConnection.Http, 503).asPlayerFailure()
+        fun manual(issue: SitePlayerFailure) = issue.nextEntryTarget(SiteRequest.Manual, null, url, EntryConnection.Http)
+        assertEquals(url, manual(temporary))
+        assertEquals(null, manual(temporary.copy(retryAfter=true)))
+        assertEquals(null, manual(forbidden))
+        assertEquals(null, temporary.nextEntryTarget(SiteRequest.Automatic, null, url, EntryConnection.Http))
+        assertEquals(null, temporary.nextEntryTarget(SiteRequest.Manual, null, url, EntryConnection.Browser))
+    }
+
+    @Test fun reads141HistoryAndKeepsOnlyFixedRouteAndTransportLabels() {
+        val old = "100|Automatic|Entry|Network|-6|false|-|-|-"
+        val previous = SiteIncident.recent(listOf(old), 120L).single()
+        assertEquals("播放页面 · 连接失败（-6）", previous.failure.description())
+        val item = previous.copy(failure=previous.failure.copy(
+            transport=SitePlayerFailure.Transport.parse("net::ERR_CONNECTION_REFUSED"),
+            entry=SitePlayerFailure.Entry.Alias), connection=EntryConnection.Trusted, frameAfter=SiteRequest.Manual)
+        val saved = SiteIncident.recent(listOf(old, item.encode()), 120L)
+        assertEquals(listOf(previous,item), saved)
+        for (text in listOf("连接被拒绝","同集移动端跳转","独立解析已取回页面","手动刷新后收到画面")) {
+            assertTrue(item.summary().contains(text))
+        }
+        assertTrue(SiteIncident.recent(listOf(old+"|Episode|https://private.invalid/"),120L).isEmpty())
+        assertTrue(SiteIncident.recent(listOf(old+"|Episode"),120L).isEmpty())
+    }
 
     @Test
     fun `network and HTTP failures identify the failing stage without a URL`() {
@@ -52,6 +117,17 @@ class SitePlayerFailureTest {
         assertTrue(failure.description().contains("连接被重置"))
         assertFalse(failure.copy(transport = SitePlayerFailure.Transport.ERR_BLOCKED_BY_CLIENT).canRefresh())
         assertFalse(failure.copy(code = -11).canRefresh())
+    }
+
+    @Test fun failureBeforePlaybackDoesNotClaimThatThePageIsStillLoading() {
+        val error = SitePlayerFailure(SitePlayerFailure.Stage.Entry, SitePlayerFailure.Kind.Network, -6,
+            entry = SitePlayerFailure.Entry.Episode)
+        val lines = webPlaybackSummary("等待画面", false, "中途等待", error).joinToString()
+        assertTrue(lines.contains("播放页加载失败"))
+        assertTrue(lines.contains("连接失败（-6） · 本集入口"))
+        assertFalse(lines.contains("等待画面"))
+        assertTrue(webPlaybackSummary("等待画面", false, "中途等待", null).first().contains("等待画面"))
+        assertTrue(webPlaybackSummary("已出画", true, "中途等待", error).contains("中途等待"))
     }
 
     @Test fun recentFailuresKeepOnlyBoundedTypedDataAndExpire() {

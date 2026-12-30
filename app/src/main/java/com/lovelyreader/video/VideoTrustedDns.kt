@@ -461,6 +461,12 @@ internal class AndroidTrustedVideoDnsFallback(context: Context) : TrustedVideoDn
         appContext.getSystemService(ConnectivityManager::class.java)?.activeNetwork?.socketFactory
             ?: javax.net.SocketFactory.getDefault()
 
+    /** Explicit playback recovery gets a fresh, bounded lookup, never the catalogue's stale route. */
+    suspend fun playbackAddresses(host: String): List<InetAddress> {
+        require(isVideoDnsName(host))
+        return selectTrustedDnsAddresses(host, newDnsResolver(1_500, true).resolve(host)).usableAddresses
+    }
+
     suspend fun catalogueHop(url: String, trusted: Boolean): CatalogueHop {
         val target = requireTrustedVideoHttpsUrl(url)
         val addresses = if (trusted) resolveWithAliDns(target.host, true)
